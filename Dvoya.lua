@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1
+-- KK-1024 Headless Bridge (From 380x400 Engine - No UI)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -8,16 +8,28 @@ local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
-local SERVER_BASE = "http://192.168.0.79:3000"
+local SERVER_BASE = "http://127.0.0.1:3000"
 local POLL_URL = SERVER_BASE .. "/poll"
 local PATCH_URL = SERVER_BASE .. "/patch"
 local STATUS_URL = SERVER_BASE .. "/client-status"
 
 local POLL_INTERVAL = 0.2
 local HEARTBEAT_INTERVAL = 3
+
 local MAX_CHANNELS = 512
-local MAX_PATCH_COUNT = 64
+local MIN_VALUE = 0
+local MAX_VALUE = 255
 local SEND_THROTTLE = 0.035
+local MAX_PACKETS_PER_FRAME = 32
+local MAX_PATCH_COUNT = 64
+local SPREAD_MAX_DEG = 360
+local DEFAULT_BASE_PAN_RATIO = 170 / 255
+local DEFAULT_BASE_TILT_RATIO = 128 / 255
+local BRAKE_DURATION = 0.14
+local CUE_TRANSITION_DURATION = 1.5
+
+local PRISM_STD_FOCUS, PRISM_STD_PRISM, PRISM_STD_ROT = 100, 100, 189
+local PRISM_LIN_FOCUS, PRISM_LIN_PRISM, PRISM_LIN_ROT = 125, 29, 189
 
 local WallwasherProfile = {
 	Group = "BarWash", Span = 8, Dimmer = 0, Shutter = 1,
@@ -36,24 +48,24 @@ local DEVICE_PROFILES: { [string]: { [string]: any } } = {
 	["Blinder"] = { Group = "Blinder", Span = 6, Dimmer = 0, Red = 1, Green = 2, Blue = 3, White = 4, Shutter = 5 },
 }
 
-local SHAPE_TYPES = { "Circle", "Figure8", "Wave", "Sweep", "Scissor", "TiltSine" }
 local CHASE_MODES = { "Chase", "Conv", "Counter", "Blink", "Flow", "Alt" }
-
-local COLOR_WHEEL_RGB = {
-	{ dmx = 0,   rgb = { 255, 255, 255 } }, -- Putih
-	{ dmx = 35,  rgb = { 255, 0,   0   } }, -- Merah
-	{ dmx = 67,  rgb = { 255, 80,  180 } }, -- Pink
-	{ dmx = 100, rgb = { 0,   255, 0   } }, -- Hijau
-	{ dmx = 132, rgb = { 0,   110, 255 } }, -- Biru
-	{ dmx = 163, rgb = { 255, 220, 0   } }, -- Kuning
-	{ dmx = 195, rgb = { 0,   240, 255 } }, -- Cyan
-	{ dmx = 226, rgb = { 170, 0,   255 } }, -- Ungu
-}
+local SHAPE_TYPES = { "Circle", "Figure8", "Wave", "Sweep", "Scissor", "TiltSine" }
+local BEAM_COLORS = { 0, 35, 67, 100, 132, 163, 195, 226 }
 
 local state = {
 	universe = 1,
 	patchedByUniv = { [1] = {}, [2] = {} } :: { [number]: { any } },
 	selectedIndices = {} :: { [number]: boolean },
+	paramRatios = {
+		Dimmer = 0, Shutter = 0, Red = 0, Green = 0, Blue = 0, White = 0,
+		Effect = 0, Effect2 = 0, Speed = 0,
+		Pan = DEFAULT_BASE_PAN_RATIO, PanFine = 0,
+		Tilt = DEFAULT_BASE_TILT_RATIO, TiltFine = 0,
+		Color = 0, Gobo = 0, Prism = 0, PrismRot = 0, Focus = 0,
+	},
+	prismMode = "NONE",
+	prismRotateActive = false,
+	dimmerHome = {} :: { [string]: number },
 	univBuffers = { [1] = buffer.create(MAX_CHANNELS), [2] = buffer.create(MAX_CHANNELS) },
 	lastSendTime = {} :: { [string]: number },
 	lastSentVal = {} :: { [string]: number },
@@ -61,23 +73,46 @@ local state = {
 	txQueueData = {} :: { [string]: { ch: number, val: number } },
 	txCursor = 1,
 	chaseRunning = false,
+	chaseSession = 0,
 	chaseModeIdx = 1,
 	chaseStepDelay = 0.12,
+	chasePeakDimmer = 255,
+	chasePulseMode = false,
 	chaseReverse = false,
-	shapeActive = false,
+	chaseTurn = false,
+	dimmerBrakeToken = 0,
 	shapeTypeIdx = 1,
-	shapeSize = 50,
-	shapeSpread = 180,
+	shapeSize = 40,
 	shapeSpeed = 1.0,
-	shapeOffset = 0,
+	shapeSpread = 360,
 	shapeReverse = false,
-	prismMode = "NONE",
-	prismRotateActive = false,
-	rainbowTask = nil :: thread?,
+	shapeSlotsByUniv = { [1] = {}, [2] = {} } :: { [number]: { [number]: any } },
+	shapeAccum = 0,
+	shapeFrame = 0,
+	cueTransition = { active = false, univ = 1, elapsed = 0, duration = CUE_TRANSITION_DURATION, startVals = {}, targetVals = {}, skipChannels = {}, pendingSnap = nil },
+	cueSlotsByUniv = { [1] = {}, [2] = {} },
+	chaseSlotsByUniv = { [1] = {}, [2] = {} },
+	standbySlotsByUniv = { [1] = {}, [2] = {} },
+	activeCueSlot = nil :: number?,
+	activeChaseSlot = nil :: number?,
+	activeStandbySlot = nil :: number?,
 	remote = nil :: any,
 	lastPatchSig = "",
-	activeRgb = { 255, 255, 255 },
+	rainbowTask = nil :: thread?,
+	seqTask = nil :: thread?,
+	seqSel = 1,
 }
+
+local fn = {} :: { [string]: (...any) -> any }
+
+local function ensureUniverse(univ: number)
+	if not state.patchedByUniv[univ] then state.patchedByUniv[univ] = {} end
+	if not state.univBuffers[univ] then state.univBuffers[univ] = buffer.create(MAX_CHANNELS) end
+	if not state.shapeSlotsByUniv[univ] then state.shapeSlotsByUniv[univ] = {} end
+	if not state.cueSlotsByUniv[univ] then state.cueSlotsByUniv[univ] = {} end
+	if not state.chaseSlotsByUniv[univ] then state.chaseSlotsByUniv[univ] = {} end
+	if not state.standbySlotsByUniv[univ] then state.standbySlotsByUniv[univ] = {} end
+end
 
 local function isDmxRemote(obj: Instance): boolean
 	return obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent")
@@ -126,30 +161,14 @@ local function fireDmxPacket(channel: number, val: number)
 	end
 end
 
-local function sendChannelValue(univ: number, channel: number, rawVal: number, bypassThrottle: boolean?)
-	local ch = math.floor(tonumber(channel) or 0)
-	local num = tonumber(rawVal)
-	if ch < 1 or ch > MAX_CHANNELS or not num then return end
-	local val = math.clamp(math.floor(num + 0.5), 0, 255)
-	local uBuf = state.univBuffers[univ] or state.univBuffers[1]
-	buffer.writeu8(uBuf, ch - 1, val)
-
-	local key = tostring(univ) .. ":" .. tostring(ch)
-	local now = os.clock()
-	if bypassThrottle or (now - (state.lastSendTime[key] or 0)) >= SEND_THROTTLE then
-		state.lastSendTime[key] = now
-		state.lastSentVal[key] = val
-		state.txQueueData[key] = nil
-		fireDmxPacket(ch, val)
-	else
-		if not state.txQueueData[key] then table.insert(state.txQueueOrder, key) end
-		state.txQueueData[key] = { ch = ch, val = val }
-	end
+local function enqueueDmxPacket(key: string, ch: number, val: number)
+	if not state.txQueueData[key] then table.insert(state.txQueueOrder, key) end
+	state.txQueueData[key] = { ch = ch, val = val }
 end
 
-RunService.Heartbeat:Connect(function()
+fn.flushDmxQueue = function(maxCount: number)
 	local sent = 0
-	while state.txCursor <= #state.txQueueOrder and sent < 32 do
+	while state.txCursor <= #state.txQueueOrder and sent < maxCount do
 		local key = state.txQueueOrder[state.txCursor]
 		state.txCursor += 1
 		local pkt = state.txQueueData[key]
@@ -165,7 +184,33 @@ RunService.Heartbeat:Connect(function()
 		table.clear(state.txQueueOrder)
 		state.txCursor = 1
 	end
-end)
+end
+
+fn.flushAllDmxQueue = function()
+	while #state.txQueueOrder >= state.txCursor do
+		fn.flushDmxQueue(24)
+		if #state.txQueueOrder >= state.txCursor then RunService.Heartbeat:Wait() end
+	end
+end
+
+fn.sendChannelValue = function(univ: number, channel: number, rawVal: number, bypassThrottle: boolean?)
+	local ch = math.floor(tonumber(channel) or 0)
+	local num = tonumber(rawVal)
+	if ch < 1 or ch > MAX_CHANNELS or not num then return end
+	local val = math.clamp(math.floor(num + 0.5), MIN_VALUE, MAX_VALUE)
+	ensureUniverse(univ)
+	buffer.writeu8(state.univBuffers[univ], ch - 1, val)
+
+	local key = tostring(univ) .. ":" .. tostring(ch)
+	local now = os.clock()
+	if bypassThrottle then enqueueDmxPacket(key, ch, val); return end
+	if state.lastSentVal[key] == val then return end
+	if (now - (state.lastSendTime[key] or 0)) < SEND_THROTTLE then enqueueDmxPacket(key, ch, val); return end
+	state.lastSendTime[key] = now
+	state.lastSentVal[key] = val
+	state.txQueueData[key] = nil
+	fireDmxPacket(ch, val)
+end
 
 local function getProfile(devType: string)
 	return DEVICE_PROFILES[devType] or { Group = "Generic", Span = 8, Dimmer = 0 }
@@ -180,70 +225,31 @@ local function resolveFixtureType(rawFixture: any, channels: any): string
 	elseif string.find(lower, "strobe", 1, true) then return "STROBE_1000W"
 	elseif string.find(lower, "blinder", 1, true) then return "Blinder"
 	elseif string.find(lower, "par", 1, true) then return "Parled" end
-
 	local chNum = tonumber(channels) or 16
 	if chNum == 6 then return "Parled" end
 	if chNum == 8 then return "Wallwasher_24X3W" end
 	return "ClaraS14"
 end
 
-local function getTargets()
+local function getDimmerChannel(item: any): number?
+	local off = item.Profile and item.Profile.Dimmer
+	if type(off) == "number" then
+		local ch = item.Address + off
+		if ch >= 1 and ch <= MAX_CHANNELS then return ch end
+	end
+	return nil
+end
+
+fn.getTargetFixtures = function(): ({ any }, boolean)
 	local list = state.patchedByUniv[state.universe] or {}
-	local out = {}
-	local hasSel = false
+	local out, hasSel = {}, false
 	for idx, active in pairs(state.selectedIndices) do
-		if active and list[idx] then
-			hasSel = true
-			table.insert(out, list[idx])
-		end
+		if active and list[idx] then hasSel = true; table.insert(out, list[idx]) end
 	end
 	if not hasSel then
-		for _, item in pairs(list) do
-			if type(item) == "table" then table.insert(out, item) end
-		end
-		table.sort(out, function(a, b) return (a.Index or 0) < (b.Index or 0) end)
+		for _, item in ipairs(list) do table.insert(out, item) end
 	end
-	return out
-end
-
-local function buildPatchItem(entry: any)
-	local beamId = math.clamp(math.floor(tonumber(entry.beamId) or 1), 1, MAX_PATCH_COUNT)
-	local univ = (tonumber(entry.universe) == 2) and 2 or 1
-	local addr = math.clamp(math.floor(tonumber(entry.address) or 1), 1, MAX_CHANNELS)
-	local devType = resolveFixtureType(entry.fixture, entry.channels)
-	local prof = getProfile(devType)
-	local span = tonumber(entry.channels) or prof.Span or 8
-
-	return univ, beamId, {
-		Index = beamId,
-		Type = devType,
-		Address = addr,
-		EndAddress = math.min(MAX_CHANNELS, addr + span - 1),
-		Profile = prof,
-	}
-end
-
-local function applySinglePatch(entry: any, switchUniverse: boolean?)
-	if type(entry) ~= "table" then return end
-	local univ, beamId, item = buildPatchItem(entry)
-	if switchUniverse ~= false then state.universe = univ end
-	state.patchedByUniv[univ][beamId] = item
-end
-
-local function replacePatchList(list: any)
-	state.patchedByUniv = { [1] = {}, [2] = {} }
-	state.selectedIndices = {}
-	if type(list) ~= "table" then return end
-
-	local firstUniv = nil
-	for _, entry in ipairs(list) do
-		if type(entry) == "table" then
-			local univ, beamId, item = buildPatchItem(entry)
-			if not firstUniv then firstUniv = univ end
-			state.patchedByUniv[univ][beamId] = item
-		end
-	end
-	if firstUniv then state.universe = firstUniv end
+	return out, hasSel
 end
 
 local function computePatchSig(list: any): string
@@ -252,10 +258,10 @@ local function computePatchSig(list: any): string
 	for _, p in ipairs(list) do
 		if type(p) == "table" then
 			table.insert(parts, table.concat({
-				tostring(p.beamId or 0),
-				tostring(p.fixture or ""),
+				tostring(p.beamId or p.Index or 0),
+				tostring(p.fixture or p.Type or ""),
 				tostring(p.universe or 1),
-				tostring(p.address or 1),
+				tostring(p.address or p.Address or 1),
 				tostring(p.channels or 0),
 			}, ":"))
 		end
@@ -263,37 +269,372 @@ local function computePatchSig(list: any): string
 	return table.concat(parts, "|")
 end
 
-local function applyAutoPatch(cfg: any)
-	if type(cfg) ~= "table" then return end
-	if type(cfg.patches) == "table" then
-		replacePatchList(cfg.patches)
-		state.lastPatchSig = computePatchSig(cfg.patches)
+local function replacePatchList(list: any)
+	state.patchedByUniv = { [1] = {}, [2] = {} }
+	state.selectedIndices = {}
+	ensureUniverse(1); ensureUniverse(2)
+	if type(list) ~= "table" then return end
+	local firstUniv = nil
+	for i, entry in ipairs(list) do
+		if type(entry) == "table" then
+			local idx = math.clamp(math.floor(tonumber(entry.beamId or entry.Index) or i), 1, MAX_PATCH_COUNT)
+			local univ = (tonumber(entry.universe) == 2) and 2 or 1
+			local addr = math.clamp(math.floor(tonumber(entry.address or entry.Address) or 1), 1, MAX_CHANNELS)
+			local devType = resolveFixtureType(entry.fixture or entry.Type, entry.channels)
+			local prof = getProfile(devType)
+			local span = tonumber(entry.channels) or prof.Span or 8
+			if not firstUniv then firstUniv = univ end
+			state.patchedByUniv[univ][idx] = {
+				Index = idx, Type = devType, Address = addr,
+				EndAddress = math.min(MAX_CHANNELS, addr + span - 1), Profile = prof,
+			}
+		end
+	end
+	if firstUniv then state.universe = firstUniv end
+end
+
+-- Chase Engine (dengan getStepDimmerMapPerDevice dari script 380x400)
+local chaseJobs: { [number]: any } = {}
+local nextChaseJobId = 0
+local fixtureChaseOwner: { [number]: number } = {}
+
+local function hasActiveChaseJobs(): boolean
+	for _, j in pairs(chaseJobs) do if j and j.running then return true end end
+	return false
+end
+
+local function mapReverse(n: number, idx: number, rev: boolean?): number
+	return (rev and n > 0) and (n - idx + 1) or idx
+end
+
+local function getStepDimmerMap(n: number, step: number, mode: string, peak: number, reverse: boolean?)
+	local dimMap: { [number]: number } = {}
+	if n <= 0 then return dimMap end
+	if mode == "Blink" then
+		for i = 1, n do dimMap[i] = peak end
+		return dimMap
+	elseif mode == "Conv" then
+		local pairsCount = math.ceil(n / 2)
+		local p = ((step - 1) % pairsCount) + 1
+		dimMap[p], dimMap[n - p + 1] = peak, peak
+		return dimMap
+	elseif mode == "Counter" then
+		local pairsCount = math.ceil(n / 2)
+		if pairsCount == 1 then dimMap[1] = peak; return dimMap end
+		local period = (pairsCount * 2) - 2
+		local pos = (step - 1) % period
+		local p = (pos < pairsCount) and (pos + 1) or ((period - pos) + 1)
+		dimMap[p], dimMap[n - p + 1] = peak, peak
+		return dimMap
+	elseif mode == "Flow" then
+		local rawHead = ((step - 1) % n) + 1
+		local head = mapReverse(n, rawHead, reverse)
+		dimMap[head] = peak
+		if n >= 2 then dimMap[mapReverse(n, ((rawHead - 2) % n) + 1, reverse)] = peak end
+		if n >= 3 then dimMap[mapReverse(n, ((rawHead - 3) % n) + 1, reverse)] = peak end
+		return dimMap
+	elseif mode == "Alt" then
+		local oddTurn = (step % 2 == 1)
+		if reverse then oddTurn = not oddTurn end
+		for i = 1, n do if ((i % 2 == 1) == oddTurn) then dimMap[i] = peak end end
+		return dimMap
+	end
+	dimMap[mapReverse(n, ((step - 1) % n) + 1, reverse)] = peak
+	return dimMap
+end
+
+local function getStepDimmerMapPerDevice(targets: { any }, step: number, mode: string, peak: number, reverse: boolean?, turn: boolean?)
+	local groups, order = {}, {}
+	for i, entry in ipairs(targets) do
+		local grp = (entry.item and entry.item.Profile and entry.item.Profile.Group) or "?"
+		if not groups[grp] then groups[grp] = {}; table.insert(order, grp) end
+		table.insert(groups[grp], i)
+	end
+	local out = {}
+	if #order == 0 then return out end
+	if turn then
+		local active = ((step - 1) % #order) + 1
+		local inner = math.floor((step - 1) / #order) + 1
+		local idxs = groups[order[active]]
+		local sub = getStepDimmerMap(#idxs, inner, mode, peak, reverse)
+		for k, gi in ipairs(idxs) do if sub[k] then out[gi] = sub[k] end end
+		return out
+	end
+	for _, grp in ipairs(order) do
+		local idxs = groups[grp]
+		local sub = getStepDimmerMap(#idxs, step, mode, peak, reverse)
+		for k, gi in ipairs(idxs) do if sub[k] then out[gi] = sub[k] end end
+	end
+	return out
+end
+
+local function stopChase(zeroTargets: boolean?)
+	state.chaseSession += 1
+	state.chaseRunning = false
+	for jobId, job in pairs(chaseJobs) do
+		if job then
+			job.running = false
+			if job.thread then pcall(task.cancel, job.thread) end
+			if zeroTargets then
+				for _, entry in ipairs(job.targets or {}) do
+					fn.sendChannelValue(job.univ, entry.ch, 0, true)
+				end
+			end
+		end
+		chaseJobs[jobId] = nil
+	end
+	table.clear(fixtureChaseOwner)
+	if zeroTargets then fn.flushAllDmxQueue() end
+end
+
+local function startChase(forcePulse: boolean?)
+	stopChase(false)
+	if forcePulse ~= nil then state.chasePulseMode = forcePulse end
+	local univ = state.universe
+	local targets = fn.getTargetFixtures()
+	local dimmerTargets = {}
+	for _, item in ipairs(targets) do
+		local dimCh = getDimmerChannel(item)
+		if dimCh then table.insert(dimmerTargets, { item = item, ch = dimCh }) end
+	end
+	if #dimmerTargets == 0 then return end
+
+	nextChaseJobId += 1
+	local jobId = nextChaseJobId
+	local job = {
+		id = jobId, univ = univ, running = true,
+		modeIdx = state.chaseModeIdx, stepDelay = state.chaseStepDelay,
+		peakDimmer = state.chasePeakDimmer, pulseMode = state.chasePulseMode,
+		reverse = state.chaseReverse, turn = state.chaseTurn,
+		targets = dimmerTargets, thread = nil,
+	}
+	chaseJobs[jobId] = job
+	state.chaseRunning = true
+
+	job.thread = task.spawn(function()
+		local step = 1
+		while job.running and chaseJobs[job.id] == job do
+			local mode = CHASE_MODES[job.modeIdx] or "Chase"
+			local dimMap = getStepDimmerMapPerDevice(job.targets, step, mode, job.peakDimmer, job.reverse, job.turn)
+			for i, entry in ipairs(job.targets) do
+				if not job.running then return end
+				local val = dimMap[i] or 0
+				if entry.item.Profile.Group == "MovingHead" and type(entry.item.Profile.Shutter) == "number" and val > 0 then
+					fn.sendChannelValue(job.univ, entry.item.Address + entry.item.Profile.Shutter, 255, false)
+				end
+				fn.sendChannelValue(job.univ, entry.ch, val, false)
+			end
+			if job.pulseMode or mode == "Blink" then
+				task.wait(math.max(0.015, math.min(0.04, job.stepDelay * 0.3)))
+				for _, entry in ipairs(job.targets) do
+					if not job.running then return end
+					fn.sendChannelValue(job.univ, entry.ch, 0, false)
+				end
+			end
+			step += 1
+			task.wait(math.max(0.02, job.stepDelay))
+		end
+	end)
+end
+
+-- Shape Loop
+local shapeThread: thread? = nil
+local function setShapeActive(active: boolean)
+	state.shapeSlotsByUniv[state.universe] = state.shapeSlotsByUniv[state.universe] or {}
+	if not active then
+		for _, item in ipairs(state.patchedByUniv[state.universe] or {}) do
+			state.shapeSlotsByUniv[state.universe][item.Index] = nil
+			if type(item.Profile.Pan) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Pan, math.floor(DEFAULT_BASE_PAN_RATIO * 255), true) end
+			if type(item.Profile.Tilt) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Tilt, math.floor(DEFAULT_BASE_TILT_RATIO * 255), true) end
+		end
+		fn.flushAllDmxQueue()
 		return
 	end
-
-	local univ = (tonumber(cfg.universe) == 2) and 2 or 1
-	local chNum = tonumber(cfg.channels) or 16
-	local count = math.clamp(math.floor(tonumber(cfg.count) or 12), 1, MAX_PATCH_COUNT)
-	local startAddr = math.clamp(math.floor(tonumber(cfg.startAddress) or 1), 1, MAX_CHANNELS)
-	local devType = resolveFixtureType(cfg.fixture, chNum)
-	local prof = getProfile(devType)
-	local span = prof.Span or chNum
-
-	local rebuilt = {}
-	for i = 1, count do
-		local st = math.min(MAX_CHANNELS, startAddr + (i - 1) * span)
-		rebuilt[i] = {
-			Index = i,
-			Type = devType,
-			Address = st,
-			EndAddress = math.min(MAX_CHANNELS, st + span - 1),
-			Profile = prof,
+	local sName = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
+	for _, item in ipairs(fn.getTargetFixtures()) do
+		state.shapeSlotsByUniv[state.universe][item.Index] = {
+			running = true, shapeName = sName, phase = 0,
+			basePan = state.paramRatios.Pan or DEFAULT_BASE_PAN_RATIO,
+			baseTilt = state.paramRatios.Tilt or DEFAULT_BASE_TILT_RATIO,
 		}
 	end
-	state.universe = univ
-	state.patchedByUniv[univ] = rebuilt
-	state.selectedIndices = {}
+	if shapeThread then return end
+	shapeThread = task.spawn(function()
+		while true do
+			local hasAny = false
+			local slots = state.shapeSlotsByUniv[state.universe] or {}
+			local list = state.patchedByUniv[state.universe] or {}
+			local n = math.max(1, #list)
+			for i, item in ipairs(list) do
+				local sl = slots[item.Index]
+				if sl and sl.running then
+					hasAny = true
+					local dir = state.shapeReverse and -1 or 1
+					sl.phase = (sl.phase + 0.05 * state.shapeSpeed * math.pi * 2 * dir) % (math.pi * 2)
+					local spreadRad = math.rad(state.shapeSpread) * ((i - 1) / n) * dir
+					local th = sl.phase + spreadRad
+					local amp = (state.shapeSize * 0.5) / MAX_VALUE
+					local dPan, dTilt = math.cos(th) * amp, math.sin(th) * amp
+					if sl.shapeName == "Figure8" then dPan, dTilt = math.sin(th) * amp, math.sin(th * 2) * amp * 0.75
+					elseif sl.shapeName == "Wave" then dPan, dTilt = math.sin(th) * amp, math.cos(th * 0.5) * amp * 0.35
+					elseif sl.shapeName == "Scissor" then dPan, dTilt = math.sin(th) * amp * ((i % 2 == 0) and -1 or 1), 0
+					elseif sl.shapeName == "TiltSine" then dPan, dTilt = 0, math.sin(th) * amp end
+					if type(item.Profile.Pan) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Pan, (sl.basePan + dPan) * 255, false) end
+					if type(item.Profile.Tilt) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Tilt, (sl.baseTilt + dTilt) * 255, false) end
+				end
+			end
+			if not hasAny then break end
+			task.wait(0.04)
+		end
+		shapeThread = nil
+	end)
 end
+
+local function holdBeam(on: boolean)
+	stopChase(false)
+	state.paramRatios.Dimmer = on and 1 or 0
+	for _, item in ipairs(state.patchedByUniv[state.universe] or {}) do
+		if item.Profile.Group == "MovingHead" and type(item.Profile.Shutter) == "number" then
+			fn.sendChannelValue(state.universe, item.Address + item.Profile.Shutter, on and 255 or 0, true)
+		end
+		if type(item.Profile.Dimmer) == "number" then
+			fn.sendChannelValue(state.universe, item.Address + item.Profile.Dimmer, on and 255 or 0, true)
+		end
+	end
+	fn.flushAllDmxQueue()
+end
+
+local function handleWebCommand(data: any)
+	local action = tostring(data.action or "NONE")
+	local value = data.value
+	local meta = (type(data.meta) == "table") and data.meta or {}
+
+	if action == "BLACKOUT" or action == "CHASE_OFF" then
+		stopChase(true); setShapeActive(false)
+		if state.rainbowTask then task.cancel(state.rainbowTask); state.rainbowTask = nil end
+		holdBeam(false)
+	elseif action == "ALL_DIM_255" or action == "HOLD_ON" then
+		holdBeam(true)
+	elseif action == "HOLD_OFF" then
+		holdBeam(false)
+	elseif action == "MINI_BRUTE" then
+		for _, item in ipairs(fn.getTargetFixtures()) do
+			if item.Profile.Group == "MovingHead" and type(item.Profile.Shutter) == "number" then
+				fn.sendChannelValue(state.universe, item.Address + item.Profile.Shutter, 255, true)
+			end
+			if type(item.Profile.Dimmer) == "number" then
+				fn.sendChannelValue(state.universe, item.Address + item.Profile.Dimmer, 255, true)
+			end
+		end
+		fn.flushAllDmxQueue()
+	elseif action == "CLEAR_PATCH" then
+		stopChase(true); setShapeActive(false)
+		state.patchedByUniv[state.universe] = {}; state.selectedIndices = {}
+		buffer.fill(state.univBuffers[state.universe], 0, 0, MAX_CHANNELS)
+	elseif action == "CHASE_MODE" then
+		state.chaseModeIdx = math.clamp(math.floor(tonumber(value) or 1), 1, #CHASE_MODES)
+		state.chasePulseMode = (CHASE_MODES[state.chaseModeIdx] == "Blink")
+		startChase(state.chasePulseMode)
+	elseif action == "CHASE_DIR" then
+		state.chaseReverse = not state.chaseReverse
+		if hasActiveChaseJobs() then startChase(state.chasePulseMode) end
+	elseif action == "CHASE_SPEED" then
+		state.chaseStepDelay = math.clamp(state.chaseStepDelay - (tonumber(value) or 0.02), 0.02, 1.0)
+		for _, j in pairs(chaseJobs) do if j then j.stepDelay = state.chaseStepDelay end end
+	elseif action == "CHASE_TURN" then
+		state.chaseTurn = not state.chaseTurn
+		if hasActiveChaseJobs() then startChase(state.chasePulseMode) end
+	elseif action == "RAINBOW_TOGGLE" then
+		if state.rainbowTask then
+			task.cancel(state.rainbowTask); state.rainbowTask = nil
+			return
+		end
+		state.rainbowTask = task.spawn(function()
+			local step = 0
+			while true do
+				local beams = {}
+				for _, item in ipairs(fn.getTargetFixtures()) do
+					if item.Profile.Group == "MovingHead" and type(item.Profile.Color) == "number" then table.insert(beams, item) end
+				end
+				for k, item in ipairs(beams) do
+					fn.sendChannelValue(state.universe, item.Address + item.Profile.Color, BEAM_COLORS[((step + k - 1) % #BEAM_COLORS) + 1], true)
+				end
+				fn.flushAllDmxQueue()
+				step += 1; task.wait(0.6)
+			end
+		end)
+	elseif action == "BEAM_COLOR" then
+		local cVal = math.clamp(math.floor(tonumber(value) or 0), 0, 255)
+		for _, item in ipairs(fn.getTargetFixtures()) do
+			if item.Profile.Group == "MovingHead" and type(item.Profile.Color) == "number" then
+				fn.sendChannelValue(state.universe, item.Address + item.Profile.Color, cVal, true)
+			end
+		end
+		fn.flushAllDmxQueue()
+	elseif action == "PRISM_TOGGLE" or action == "LIN_TOGGLE" then
+		local nextMode = (action == "PRISM_TOGGLE") and "PRISM" or "LINEAR"
+		local targetMode = (state.prismMode == nextMode) and "NONE" or nextMode
+		local fVal, pVal, rVal = 0, 0, 0
+		if targetMode == "PRISM" then fVal, pVal, rVal = PRISM_STD_FOCUS, PRISM_STD_PRISM, state.prismRotateActive and PRISM_STD_ROT or 0
+		elseif targetMode == "LINEAR" then fVal, pVal, rVal = PRISM_LIN_FOCUS, PRISM_LIN_PRISM, state.prismRotateActive and PRISM_LIN_ROT or 0 end
+		for _, item in ipairs(fn.getTargetFixtures()) do
+			if item.Profile.Group == "MovingHead" then
+				if type(item.Profile.Focus) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Focus, fVal, true) end
+				if type(item.Profile.Prism) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.Prism, pVal, true) end
+				if type(item.Profile.PrismRot) == "number" then fn.sendChannelValue(state.universe, item.Address + item.Profile.PrismRot, rVal, true) end
+			end
+		end
+		state.prismMode = targetMode
+		fn.flushAllDmxQueue()
+	elseif action == "ROTATE_TOGGLE" then
+		state.prismRotateActive = not state.prismRotateActive
+		local rVal = state.prismRotateActive and PRISM_STD_ROT or 0
+		for _, item in ipairs(fn.getTargetFixtures()) do
+			if item.Profile.Group == "MovingHead" and type(item.Profile.PrismRot) == "number" then
+				fn.sendChannelValue(state.universe, item.Address + item.Profile.PrismRot, rVal, true)
+			end
+		end
+		fn.flushAllDmxQueue()
+	elseif action == "SHAPE_TOGGLE" then
+		local anyRun = false
+		for _, sl in pairs(state.shapeSlotsByUniv[state.universe] or {}) do if sl and sl.running then anyRun = true; break end end
+		setShapeActive(not anyRun)
+	elseif action == "SHAPE_TYPE" then
+		for i, name in ipairs(SHAPE_TYPES) do if string.lower(name) == string.lower(tostring(value or "")) then state.shapeTypeIdx = i; break end end
+	elseif action == "SHAPE_SIZE" then
+		state.shapeSize = math.clamp(tonumber(value) or 40, 5, 255)
+	elseif action == "SHAPE_SPR" then
+		state.shapeSpread = math.clamp(tonumber(value) or 360, 0, SPREAD_MAX_DEG)
+	elseif action == "SHAPE_SPD" then
+		state.shapeSpeed = math.clamp(tonumber(value) or 1.0, 0.25, 4.0)
+	elseif action == "SHAPE_DIR" then
+		state.shapeReverse = not state.shapeReverse
+	elseif action == "SET_PARAM" and type(value) == "table" then
+		local pKey = tostring(value.param or "Dimmer")
+		local ratio = math.clamp(tonumber(value.value) or 0, 0, 255) / 255
+		state.paramRatios[pKey] = ratio
+		local cVal = math.floor(ratio * 255 + 0.5)
+		for _, item in ipairs(fn.getTargetFixtures()) do
+			if type(item.Profile[pKey]) == "number" then
+				fn.sendChannelValue(state.universe, item.Address + item.Profile[pKey], cVal, false)
+			end
+		end
+	elseif action == "CUE" or action == "SBY" or action == "CS_SLOT" then
+		local slotData = meta.slot
+		if type(slotData) == "table" and type(slotData.channelValues) == "table" then
+			stopChase(false)
+			for ch, val in pairs(slotData.channelValues) do
+				local cNum = tonumber(ch)
+				if cNum then fn.sendChannelValue(state.universe, cNum, val, true) end
+			end
+			fn.flushAllDmxQueue()
+		end
+	end
+end
+
+RunService.Heartbeat:Connect(function()
+	fn.flushDmxQueue(MAX_PACKETS_PER_FRAME)
+end)
 
 local function getReqFn()
 	return (syn and syn.request) or http_request or request
@@ -304,307 +645,21 @@ local function httpRequest(method, url, bodyTable)
 	local encoded = bodyTable and HttpService:JSONEncode(bodyTable) or nil
 	if reqFn then
 		local ok, res = pcall(reqFn, {
-			Url = url,
-			Method = method,
+			Url = url, Method = method,
 			Headers = { ["Content-Type"] = "application/json" },
 			Body = encoded,
 		})
-		if ok and type(res) == "table" then
-			return true, res.Body or "", res.StatusCode or 0
-		end
+		if ok and type(res) == "table" then return true, res.Body or "", res.StatusCode or 0 end
 		return false, tostring(res), 0
 	end
 	if method == "GET" then
 		local okGet, body = pcall(function() return HttpService:GetAsync(url) end)
 		if okGet and type(body) == "string" then return true, body, 200 end
-		return false, tostring(body), 0
 	end
 	return false, "No HTTP req fn", 0
 end
 
-local function applyFixtureDim(item: any, dimVal: number, rgbOverride: { number }?)
-	local prof = item.Profile
-	if type(prof.Dimmer) == "number" then
-		sendChannelValue(state.universe, item.Address + prof.Dimmer, dimVal, false)
-	end
-	if prof.Group == "MovingHead" and type(prof.Shutter) == "number" then
-		sendChannelValue(state.universe, item.Address + prof.Shutter, dimVal > 0 and 255 or 0, false)
-	end
-	if prof.Group == "BarWash" or prof.Group == "Parled" or prof.Group == "Blinder" then
-		local rgb = rgbOverride or state.activeRgb
-		local scale = (dimVal > 0) and (dimVal / 255) or 0
-		if type(prof.Red) == "number" then sendChannelValue(state.universe, item.Address + prof.Red, rgb[1] * scale, false) end
-		if type(prof.Green) == "number" then sendChannelValue(state.universe, item.Address + prof.Green, rgb[2] * scale, false) end
-		if type(prof.Blue) == "number" then sendChannelValue(state.universe, item.Address + prof.Blue, rgb[3] * scale, false) end
-		if type(prof.White) == "number" then sendChannelValue(state.universe, item.Address + prof.White, dimVal, false) end
-	end
-end
-
-local function stopChase()
-	state.chaseRunning = false
-end
-
-local function startChase()
-	if state.chaseRunning then return end
-	state.chaseRunning = true
-	task.spawn(function()
-		local step = 0
-		while state.chaseRunning do
-			local targets = getTargets()
-			local n = #targets
-			if n > 0 then
-				local mode = state.chaseModeIdx
-				local half = math.max(1, math.ceil(n / 2))
-				local midL = math.floor((n - 1) / 2)
-				local midR = math.ceil((n - 1) / 2)
-
-				for i, item in ipairs(targets) do
-					local idx0 = i - 1
-					local level = 0
-					if mode == 4 then -- Blink
-						level = (step % 2 == 0) and 255 or 0
-					elseif mode == 6 then -- Alt
-						level = ((idx0 % 2) == (step % 2)) and 255 or 0
-					elseif mode == 2 then -- Conv
-						local p = state.chaseReverse and (half - 1 - (step % half)) or (step % half)
-						level = (i == (p + 1) or i == (n - p)) and 255 or 0
-					elseif mode == 3 then -- Counter
-						local p = state.chaseReverse and (half - 1 - (step % half)) or (step % half)
-						local lIdx = math.max(1, midL + 1 - p)
-						local rIdx = math.min(n, midR + 1 + p)
-						level = (i == lIdx or i == rIdx) and 255 or 0
-					elseif mode == 5 then -- Flow
-						local head = state.chaseReverse and ((n - 1 - (step % n)) % n) or (step % n)
-						local d = state.chaseReverse and ((idx0 - head) % n) or ((head - idx0) % n)
-						level = (d == 0) and 255 or ((d == 1 or d == 2) and 120 or 0)
-					else -- Chase
-						local head = state.chaseReverse and ((n - 1 - (step % n)) % n) or (step % n)
-						level = (idx0 == head) and 255 or 0
-					end
-					applyFixtureDim(item, level)
-				end
-				step += 1
-			end
-			task.wait(math.max(0.02, state.chaseStepDelay))
-		end
-	end)
-end
-
-local function setAllDimmer(val: number)
-	for _, item in ipairs(getTargets()) do
-		applyFixtureDim(item, val)
-	end
-end
-
-local function applyColorWheel(dmxVal: number)
-	local best = COLOR_WHEEL_RGB[1]
-	local bestDiff = 999
-	for _, c in ipairs(COLOR_WHEEL_RGB) do
-		local diff = math.abs(c.dmx - dmxVal)
-		if diff < bestDiff then bestDiff = diff; best = c end
-	end
-	state.activeRgb = best.rgb
-
-	for _, item in ipairs(getTargets()) do
-		local prof = item.Profile
-		if prof.Group == "MovingHead" and type(prof.Color) == "number" then
-			sendChannelValue(state.universe, item.Address + prof.Color, dmxVal, true)
-		elseif prof.Group == "BarWash" or prof.Group == "Parled" or prof.Group == "Blinder" then
-			if type(prof.Red) == "number" then sendChannelValue(state.universe, item.Address + prof.Red, best.rgb[1], true) end
-			if type(prof.Green) == "number" then sendChannelValue(state.universe, item.Address + prof.Green, best.rgb[2], true) end
-			if type(prof.Blue) == "number" then sendChannelValue(state.universe, item.Address + prof.Blue, best.rgb[3], true) end
-		end
-	end
-end
-
-local function toggleRainbow()
-	if state.rainbowTask then
-		task.cancel(state.rainbowTask)
-		state.rainbowTask = nil
-		return
-	end
-	state.rainbowTask = task.spawn(function()
-		local s = 0
-		while true do
-			local targets = getTargets()
-			for i, item in ipairs(targets) do
-				local c = COLOR_WHEEL_RGB[((s + i - 1) % #COLOR_WHEEL_RGB) + 1]
-				local prof = item.Profile
-				if prof.Group == "MovingHead" and type(prof.Color) == "number" then
-					sendChannelValue(state.universe, item.Address + prof.Color, c.dmx, false)
-				elseif prof.Group == "BarWash" or prof.Group == "Parled" or prof.Group == "Blinder" then
-					if type(prof.Red) == "number" then sendChannelValue(state.universe, item.Address + prof.Red, c.rgb[1], false) end
-					if type(prof.Green) == "number" then sendChannelValue(state.universe, item.Address + prof.Green, c.rgb[2], false) end
-					if type(prof.Blue) == "number" then sendChannelValue(state.universe, item.Address + prof.Blue, c.rgb[3], false) end
-				end
-			end
-			s += 1
-			task.wait(0.6)
-		end
-	end)
-end
-
-local shapeThread: thread? = nil
-local function startShapeLoop()
-	if shapeThread then return end
-	shapeThread = task.spawn(function()
-		local t = 0
-		while state.shapeActive do
-			local targets = getTargets()
-			local n = math.max(1, #targets)
-			local amp = (state.shapeSize / 100) * 90
-			local spreadRad = math.rad(state.shapeSpread)
-			local phaseOff = (state.shapeOffset / 255) * math.pi * 2
-			local sType = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
-
-			for i, item in ipairs(targets) do
-				local prof = item.Profile
-				if prof.Group == "MovingHead" and type(prof.Pan) == "number" and type(prof.Tilt) == "number" then
-					local ratio = (n > 1) and ((i - 1) / (n - 1)) or 0
-					local dir = state.shapeReverse and -1 or 1
-					local ph = t * state.shapeSpeed * dir + ratio * spreadRad + phaseOff
-					local panVal, tiltVal = 128, 128
-					if sType == "Figure8" then
-						panVal = 128 + math.sin(ph) * amp
-						tiltVal = 128 + math.sin(ph * 2) * (amp * 0.6)
-					elseif sType == "Wave" then
-						panVal = 128 + (ratio - 0.5) * amp * 1.4
-						tiltVal = 128 + math.sin(ph) * amp
-					elseif sType == "Sweep" then
-						panVal = 128 + math.sin(ph) * amp
-						tiltVal = 128
-					elseif sType == "Scissor" then
-						local side = (i % 2 == 0) and -1 or 1
-						panVal = 128 + math.sin(ph) * amp * side
-						tiltVal = 128
-					elseif sType == "TiltSine" then
-						panVal = 128
-						tiltVal = 128 + math.sin(ph) * amp
-					else
-						panVal = 128 + math.cos(ph) * amp
-						tiltVal = 128 + math.sin(ph) * amp
-					end
-					sendChannelValue(state.universe, item.Address + prof.Pan, panVal, false)
-					sendChannelValue(state.universe, item.Address + prof.Tilt, tiltVal, false)
-				end
-			end
-			t += 0.08
-			task.wait(0.04)
-		end
-		shapeThread = nil
-	end)
-end
-
-local function applySlotParams(slot: any)
-	if type(slot) ~= "table" or type(slot.params) ~= "table" then return end
-	for pKey, pVal in pairs(slot.params) do
-		local numVal = math.clamp(tonumber(pVal) or 0, 0, 255)
-		if pKey == "Color" then
-			applyColorWheel(numVal)
-		else
-			for _, item in ipairs(getTargets()) do
-				if type(item.Profile[pKey]) == "number" then
-					sendChannelValue(state.universe, item.Address + item.Profile[pKey], numVal, false)
-				end
-			end
-		end
-	end
-end
-
-local function handleWebCommand(data: any)
-	local action = tostring(data.action or "NONE")
-	local value = data.value
-	local meta = (type(data.meta) == "table") and data.meta or {}
-
-	if action == "DMX_PATCH" then
-		applySinglePatch((next(meta) ~= nil) and meta or value, true)
-	elseif action == "DMX_AUTO_PATCH" then
-		applyAutoPatch((type(value) == "table") and value or meta)
-	elseif action == "BLACKOUT" or action == "CHASE_OFF" then
-		stopChase()
-		state.shapeActive = false
-		if state.rainbowTask then task.cancel(state.rainbowTask); state.rainbowTask = nil end
-		setAllDimmer(0)
-	elseif action == "ALL_DIM_255" or action == "MINI_BRUTE" then
-		setAllDimmer(255)
-	elseif action == "CHASE_MODE" then
-		state.chaseModeIdx = math.clamp(math.floor(tonumber(value) or 1), 1, #CHASE_MODES)
-		startChase()
-	elseif action == "CHASE_DIR" then
-		state.chaseReverse = not state.chaseReverse
-	elseif action == "CHASE_SPEED" then
-		state.chaseStepDelay = math.clamp(state.chaseStepDelay - (tonumber(value) or 0), 0.02, 1.0)
-	elseif action == "RAINBOW_TOGGLE" then
-		toggleRainbow()
-	elseif action == "SHAPE_TOGGLE" then
-		state.shapeActive = not state.shapeActive
-		if state.shapeActive then startShapeLoop() end
-	elseif action == "SHAPE_TYPE" then
-		local sName = tostring(value or "")
-		for i, name in ipairs(SHAPE_TYPES) do
-			if string.lower(name) == string.lower(sName) then state.shapeTypeIdx = i; break end
-		end
-	elseif action == "SHAPE_SIZE" then
-		state.shapeSize = math.clamp(tonumber(value) or 50, 0, 100)
-	elseif action == "SHAPE_SPR" then
-		state.shapeSpread = math.clamp(tonumber(value) or 180, 0, 360)
-	elseif action == "SHAPE_SPD" then
-		state.shapeSpeed = math.clamp(tonumber(value) or 1.0, 0.1, 3.0)
-	elseif action == "SHAPE_OFFS" then
-		state.shapeOffset = math.clamp(tonumber(value) or 0, 0, 255)
-	elseif action == "SHAPE_DIR" then
-		state.shapeReverse = not state.shapeReverse
-	elseif action == "CUE" or action == "SBY" or action == "CS_SLOT" then
-		applySlotParams(meta.slot)
-		if action == "CS_SLOT" then
-			state.chaseModeIdx = math.clamp(math.floor(tonumber(value) or 1), 1, #CHASE_MODES)
-			startChase()
-		end
-	elseif action == "SET_PARAM" and type(value) == "table" then
-		local pKey = tostring(value.param or "Dimmer")
-		local numVal = math.clamp(tonumber(value.value) or 0, 0, 255)
-		if pKey == "Color" then
-			applyColorWheel(numVal)
-		else
-			for _, item in ipairs(getTargets()) do
-				if type(item.Profile[pKey]) == "number" then
-					sendChannelValue(state.universe, item.Address + item.Profile[pKey], numVal, false)
-				end
-			end
-		end
-	elseif action == "BEAM_COLOR" then
-		applyColorWheel(math.clamp(math.floor(tonumber(value) or 0), 0, 255))
-	elseif action == "PRISM_TOGGLE" then
-		state.prismMode = (state.prismMode == "PRISM") and "NONE" or "PRISM"
-		local fVal = (state.prismMode == "PRISM") and 100 or 0
-		local pVal = (state.prismMode == "PRISM") and 100 or 0
-		for _, item in ipairs(getTargets()) do
-			if item.Profile.Group == "MovingHead" then
-				if type(item.Profile.Focus) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Focus, fVal, true) end
-				if type(item.Profile.Prism) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Prism, pVal, true) end
-			end
-		end
-	elseif action == "LIN_TOGGLE" then
-		state.prismMode = (state.prismMode == "LINEAR") and "NONE" or "LINEAR"
-		local fVal = (state.prismMode == "LINEAR") and 125 or 0
-		local pVal = (state.prismMode == "LINEAR") and 29 or 0
-		for _, item in ipairs(getTargets()) do
-			if item.Profile.Group == "MovingHead" then
-				if type(item.Profile.Focus) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Focus, fVal, true) end
-				if type(item.Profile.Prism) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Prism, pVal, true) end
-			end
-		end
-	elseif action == "ROTATE_TOGGLE" then
-		state.prismRotateActive = not state.prismRotateActive
-		local rVal = state.prismRotateActive and 189 or 0
-		for _, item in ipairs(getTargets()) do
-			if item.Profile.Group == "MovingHead" and type(item.Profile.PrismRot) == "number" then
-				sendChannelValue(state.universe, item.Address + item.Profile.PrismRot, rVal, true)
-			end
-		end
-	end
-end
-
+-- Initial patch fetch
 task.spawn(function()
 	local ok, rawBody = httpRequest("GET", PATCH_URL)
 	if ok and rawBody ~= "" then
@@ -616,6 +671,7 @@ task.spawn(function()
 	end
 end)
 
+-- Poll loop
 local lastId = 0
 task.spawn(function()
 	while true do
@@ -630,7 +686,6 @@ task.spawn(function()
 						replacePatchList(data.patch)
 					end
 				end
-
 				local cmdId = tonumber(data.id) or 0
 				local act = tostring(data.action or "NONE")
 				if cmdId > lastId and act ~= "NONE" then
@@ -643,6 +698,7 @@ task.spawn(function()
 	end
 end)
 
+-- Heartbeat
 task.spawn(function()
 	while true do
 		local lp = Players.LocalPlayer

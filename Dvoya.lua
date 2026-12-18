@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HPu 1
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -15,9 +15,31 @@ local STATUS_URL = SERVER_BASE .. "/client-status"
 
 local POLL_INTERVAL = 0.2
 local HEARTBEAT_INTERVAL = 3
+
 local MAX_CHANNELS = 512
-local MAX_PATCH_COUNT = 32
+local MIN_VALUE = 0
+local MAX_VALUE = 255
 local SEND_THROTTLE = 0.035
+local MAX_PACKETS_PER_FRAME = 32
+local MAX_PATCH_COUNT = 32
+local PAN_MAX_DEG = 540
+local TILT_MAX_DEG = 270
+local SPREAD_MAX_DEG = 360
+local DEFAULT_BASE_PAN_RATIO = 170 / 255
+local DEFAULT_BASE_TILT_RATIO = 128 / 255
+local BRAKE_DURATION = 0.14
+local CUE_TRANSITION_DURATION = 1.5
+local CUE_SLOT_COUNT = 6
+local CHASE_SLOT_COUNT = 5
+local STANDBY_SLOT_COUNT = 4
+
+local PRISM_STD_FOCUS = 100
+local PRISM_STD_PRISM = 100
+local PRISM_STD_ROT = 189
+
+local PRISM_LIN_FOCUS = 125
+local PRISM_LIN_PRISM = 29
+local PRISM_LIN_ROT = 189
 
 local WallwasherProfile = {
 	Group = "BarWash", Span = 8, Dimmer = 0, Shutter = 1,
@@ -109,7 +131,7 @@ local function sendChannelValue(univ, channel, rawVal, bypassThrottle)
 	local ch = math.floor(tonumber(channel) or 0)
 	local num = tonumber(rawVal)
 	if ch < 1 or ch > MAX_CHANNELS or not num then return end
-	local val = math.clamp(math.floor(num + 0.5), 0, 255)
+	local val = math.clamp(math.floor(num + 0.5), MIN_VALUE, MAX_VALUE)
 	local uBuf = state.univBuffers[univ] or state.univBuffers[1]
 	buffer.writeu8(uBuf, ch - 1, val)
 
@@ -128,7 +150,7 @@ end
 
 RunService.Heartbeat:Connect(function()
 	local sent = 0
-	while state.txCursor <= #state.txQueueOrder and sent < 32 do
+	while state.txCursor <= #state.txQueueOrder and sent < MAX_PACKETS_PER_FRAME do
 		local key = state.txQueueOrder[state.txCursor]
 		state.txCursor += 1
 		local pkt = state.txQueueData[key]
@@ -166,9 +188,25 @@ local function resolveFixtureType(rawFixture, channels)
 	return "ClaraS14"
 end
 
-local function getTargets()
+local function getTargets(targetIds)
 	local list = state.patchedByUniv[state.universe] or {}
 	local out = {}
+
+	if type(targetIds) == "table" and #targetIds > 0 then
+		local wanted = {}
+		for _, id in ipairs(targetIds) do
+			local num = tonumber(id)
+			if num then wanted[math.floor(num)] = true end
+		end
+		for idx, item in pairs(list) do
+			if type(item) == "table" and wanted[idx] then
+				table.insert(out, item)
+			end
+		end
+		table.sort(out, function(a, b) return a.Index < b.Index end)
+		if #out > 0 then return out end
+	end
+
 	local hasSel = false
 	for idx, active in pairs(state.selectedIndices) do
 		if active and list[idx] then
@@ -177,12 +215,15 @@ local function getTargets()
 		end
 	end
 	if not hasSel then
-		for _, item in ipairs(list) do table.insert(out, item) end
+		for _, item in pairs(list) do
+			if type(item) == "table" then table.insert(out, item) end
+		end
+		table.sort(out, function(a, b) return a.Index < b.Index end)
 	end
 	return out
 end
 
-local function applySinglePatch(entry)
+local function applySinglePatch(entry, selectAdded)
 	if type(entry) ~= "table" then return end
 	local beamId = math.clamp(math.floor(tonumber(entry.beamId) or 1), 1, MAX_PATCH_COUNT)
 	local univ = (tonumber(entry.universe) == 2) and 2 or 1
@@ -199,7 +240,9 @@ local function applySinglePatch(entry)
 		EndAddress = math.min(MAX_CHANNELS, addr + span - 1),
 		Profile = prof,
 	}
-	state.selectedIndices = { [beamId] = true }
+	if selectAdded then
+		state.selectedIndices = { [beamId] = true }
+	end
 end
 
 local function applyAutoPatch(cfg)
@@ -260,20 +303,20 @@ local function stopChase()
 	state.chaseRunning = false
 end
 
-local function startChase()
+local function startChase(targetIds)
 	if state.chaseRunning then return end
 	state.chaseRunning = true
 	task.spawn(function()
 		local step = 1
 		while state.chaseRunning do
-			local targets = getTargets()
+			local targets = getTargets(targetIds)
 			local n = #targets
 			if n > 0 then
 				local activeIdx = ((step - 1) % n) + 1
 				if state.chaseReverse then activeIdx = n - activeIdx + 1 end
 				for i, item in ipairs(targets) do
 					if type(item.Profile.Dimmer) == "number" then
-						sendChannelValue(state.universe, item.Address + item.Profile.Dimmer, (i == activeIdx) and 255 or 0, false)
+						sendChannelValue(state.universe, item.Address + item.Profile.Dimmer, (i == activeIdx) and MAX_VALUE or MIN_VALUE, false)
 					end
 				end
 				step += 1
@@ -283,15 +326,15 @@ local function startChase()
 	end)
 end
 
-local function setAllDimmer(val)
-	for _, item in ipairs(getTargets()) do
+local function setAllDimmer(val, targetIds)
+	for _, item in ipairs(getTargets(targetIds)) do
 		if type(item.Profile.Dimmer) == "number" then
 			sendChannelValue(state.universe, item.Address + item.Profile.Dimmer, val, true)
 		end
 	end
 end
 
-local function toggleRainbow()
+local function toggleRainbow(targetIds)
 	if state.rainbowTask then
 		task.cancel(state.rainbowTask)
 		state.rainbowTask = nil
@@ -302,7 +345,7 @@ local function toggleRainbow()
 		local s = 0
 		while true do
 			local idx = 0
-			for _, item in ipairs(getTargets()) do
+			for _, item in ipairs(getTargets(targetIds)) do
 				if item.Profile.Group == "MovingHead" and type(item.Profile.Color) == "number" then
 					idx += 1
 					sendChannelValue(state.universe, item.Address + item.Profile.Color, colors[((s + idx - 1) % #colors) + 1], true)
@@ -318,45 +361,47 @@ local function handleWebCommand(data)
 	local action = tostring(data.action or "NONE")
 	local value = data.value
 	local meta = (type(data.meta) == "table") and data.meta or {}
+	local targetIds = meta.targetIds
 
 	if action == "DMX_PATCH" then
-		applySinglePatch((next(meta) ~= nil) and meta or value)
+		applySinglePatch((next(meta) ~= nil) and meta or value, true)
 	elseif action == "DMX_AUTO_PATCH" then
 		applyAutoPatch((type(value) == "table") and value or meta)
 	elseif action == "BLACKOUT" or action == "CHASE_OFF" then
 		stopChase()
-		setAllDimmer(0)
+		setAllDimmer(MIN_VALUE, targetIds)
 	elseif action == "ALL_DIM_255" or action == "MINI_BRUTE" then
-		setAllDimmer(255)
+		setAllDimmer(MAX_VALUE, targetIds)
 	elseif action == "CHASE_MODE" then
 		state.chaseModeIdx = math.clamp(math.floor(tonumber(value) or 1), 1, #CHASE_MODES)
-		startChase()
+		startChase(targetIds)
 	elseif action == "CHASE_DIR" then
 		state.chaseReverse = not state.chaseReverse
 	elseif action == "CHASE_SPEED" then
 		state.chaseStepDelay = math.clamp(state.chaseStepDelay - (tonumber(value) or 0), 0.02, 1.0)
 	elseif action == "RAINBOW_TOGGLE" then
-		toggleRainbow()
+		toggleRainbow(targetIds)
 	elseif action == "SET_PARAM" and type(value) == "table" then
 		local pKey = tostring(value.param or "Dimmer")
-		local numVal = math.clamp(tonumber(value.value) or 0, 0, 255)
-		for _, item in ipairs(getTargets()) do
+		local numVal = math.clamp(tonumber(value.value) or MIN_VALUE, MIN_VALUE, MAX_VALUE)
+		for _, item in ipairs(getTargets(targetIds)) do
 			if type(item.Profile[pKey]) == "number" then
-				sendChannelValue(state.universe, item.Address + item.Profile[pKey], numVal, false)
+				sendChannelValue(state.universe, item.Address + item.Profile[pKey], numVal, true)
 			end
 		end
 	elseif action == "BEAM_COLOR" then
-		local cVal = math.clamp(math.floor(tonumber(value) or 0), 0, 255)
-		for _, item in ipairs(getTargets()) do
+		local cVal = math.clamp(math.floor(tonumber(value) or MIN_VALUE), MIN_VALUE, MAX_VALUE)
+		for _, item in ipairs(getTargets(targetIds)) do
 			if item.Profile.Group == "MovingHead" and type(item.Profile.Color) == "number" then
 				sendChannelValue(state.universe, item.Address + item.Profile.Color, cVal, true)
 			end
 		end
 	elseif action == "PRISM_TOGGLE" then
 		state.prismMode = (state.prismMode == "PRISM") and "NONE" or "PRISM"
-		local fVal = (state.prismMode == "PRISM") and 100 or 0
-		local pVal = (state.prismMode == "PRISM") and 100 or 0
-		for _, item in ipairs(getTargets()) do
+		local active = (state.prismMode == "PRISM")
+		local fVal = active and PRISM_STD_FOCUS or MIN_VALUE
+		local pVal = active and PRISM_STD_PRISM or MIN_VALUE
+		for _, item in ipairs(getTargets(targetIds)) do
 			if item.Profile.Group == "MovingHead" then
 				if type(item.Profile.Focus) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Focus, fVal, true) end
 				if type(item.Profile.Prism) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Prism, pVal, true) end
@@ -364,9 +409,10 @@ local function handleWebCommand(data)
 		end
 	elseif action == "LIN_TOGGLE" then
 		state.prismMode = (state.prismMode == "LINEAR") and "NONE" or "LINEAR"
-		local fVal = (state.prismMode == "LINEAR") and 125 or 0
-		local pVal = (state.prismMode == "LINEAR") and 29 or 0
-		for _, item in ipairs(getTargets()) do
+		local active = (state.prismMode == "LINEAR")
+		local fVal = active and PRISM_LIN_FOCUS or MIN_VALUE
+		local pVal = active and PRISM_LIN_PRISM or MIN_VALUE
+		for _, item in ipairs(getTargets(targetIds)) do
 			if item.Profile.Group == "MovingHead" then
 				if type(item.Profile.Focus) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Focus, fVal, true) end
 				if type(item.Profile.Prism) == "number" then sendChannelValue(state.universe, item.Address + item.Profile.Prism, pVal, true) end
@@ -374,8 +420,8 @@ local function handleWebCommand(data)
 		end
 	elseif action == "ROTATE_TOGGLE" then
 		state.prismRotateActive = not state.prismRotateActive
-		local rVal = state.prismRotateActive and 189 or 0
-		for _, item in ipairs(getTargets()) do
+		local rVal = state.prismRotateActive and PRISM_STD_ROT or MIN_VALUE
+		for _, item in ipairs(getTargets(targetIds)) do
 			if item.Profile.Group == "MovingHead" and type(item.Profile.PrismRot) == "number" then
 				sendChannelValue(state.universe, item.Address + item.Profile.PrismRot, rVal, true)
 			end
@@ -388,7 +434,7 @@ task.spawn(function()
 	if ok and rawBody ~= "" then
 		local decOk, list = pcall(function() return HttpService:JSONDecode(rawBody) end)
 		if decOk and type(list) == "table" then
-			for _, item in ipairs(list) do applySinglePatch(item) end
+			for _, item in ipairs(list) do applySinglePatch(item, false) end
 		end
 	end
 end)

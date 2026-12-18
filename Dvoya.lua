@@ -22,16 +22,6 @@ local MAX_VALUE = 255
 local SEND_THROTTLE = 0.035
 local MAX_PACKETS_PER_FRAME = 32
 local MAX_PATCH_COUNT = 32
-local PAN_MAX_DEG = 540
-local TILT_MAX_DEG = 270
-local SPREAD_MAX_DEG = 360
-local DEFAULT_BASE_PAN_RATIO = 170 / 255
-local DEFAULT_BASE_TILT_RATIO = 128 / 255
-local BRAKE_DURATION = 0.14
-local CUE_TRANSITION_DURATION = 1.5
-local CUE_SLOT_COUNT = 6
-local CHASE_SLOT_COUNT = 5
-local STANDBY_SLOT_COUNT = 4
 
 local PRISM_STD_FOCUS = 100
 local PRISM_STD_PRISM = 100
@@ -39,7 +29,6 @@ local PRISM_STD_ROT = 189
 
 local PRISM_LIN_FOCUS = 125
 local PRISM_LIN_PRISM = 29
-local PRISM_LIN_ROT = 189
 
 local WallwasherProfile = {
 	Group = "BarWash", Span = 8, Dimmer = 0, Shutter = 1,

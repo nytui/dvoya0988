@@ -166,6 +166,29 @@ local function sendChannelValue(univ, channel, rawVal, bypassThrottle)
 	end
 end
 
+local function getCurrentAxisRatio(univ, item, coarseKey, fineKey, fallbackVal)
+	local prof = item.Profile
+	local uBuf = state.univBuffers[univ] or state.univBuffers[1]
+	local fallbackRatio = math.clamp((fallbackVal or 0) / MAX_VALUE, 0, 1)
+	if not prof or not uBuf then return fallbackRatio end
+
+	local cOff = prof[coarseKey]
+	if type(cOff) ~= "number" then return fallbackRatio end
+	local cCh = item.Address + cOff
+	if cCh < 1 or cCh > MAX_CHANNELS then return fallbackRatio end
+
+	local coarse = buffer.readu8(uBuf, cCh - 1)
+	local fine = 0
+	local fOff = prof[fineKey]
+	if type(fOff) == "number" then
+		local fCh = item.Address + fOff
+		if fCh >= 1 and fCh <= MAX_CHANNELS then
+			fine = buffer.readu8(uBuf, fCh - 1)
+		end
+	end
+	return math.clamp((coarse + (fine / MAX_VALUE)) / MAX_VALUE, 0, 1)
+end
+
 local function getAllPatchedSorted(univ)
 	local out = {}
 	for _, item in pairs(state.patchedByUniv[univ] or {}) do
@@ -356,7 +379,10 @@ local function startShapeEngine(targetIds)
 
 	for _, item in ipairs(targets) do
 		if item.Profile and item.Profile.Group == "MovingHead" then
+			local itemUniv = item.Universe or univ
 			local prev = slots[item.Index]
+			local curPan = getCurrentAxisRatio(itemUniv, item, "Pan", "PanFine", DEFAULT_PAN)
+			local curTilt = getCurrentAxisRatio(itemUniv, item, "Tilt", "TiltFine", DEFAULT_TILT)
 			slots[item.Index] = {
 				running = true,
 				stopping = false,
@@ -368,8 +394,8 @@ local function startShapeEngine(targetIds)
 				speed = state.shapeSpeed,
 				spread = state.shapeSpread,
 				phase = (prev and prev.phase) or 0,
-				basePan = (prev and prev.basePan) or (DEFAULT_PAN / MAX_VALUE),
-				baseTilt = (prev and prev.baseTilt) or (DEFAULT_TILT / MAX_VALUE),
+				basePan = (prev and prev.running and prev.basePan) or curPan,
+				baseTilt = (prev and prev.running and prev.baseTilt) or curTilt,
 			}
 		end
 	end
@@ -473,13 +499,20 @@ local function applyParamAttribute(paramName, rawValue, targetIds)
 
 	for _, item in ipairs(getTargets(targetIds)) do
 		local prof = item.Profile
-		if type(prof[pKey]) == "number" then
-			sendChannelValue(state.universe, item.Address + prof[pKey], coarseVal, true)
-		end
-		if pKey == "Pan" and type(prof.PanFine) == "number" then
-			sendChannelValue(state.universe, item.Address + prof.PanFine, fineVal, true)
-		elseif pKey == "Tilt" and type(prof.TiltFine) == "number" then
-			sendChannelValue(state.universe, item.Address + prof.TiltFine, fineVal, true)
+		local univ = item.Universe or state.universe
+		local slots = state.shapeSlotsByUniv[univ]
+		local sl = slots and slots[item.Index]
+		if sl and sl.running and (pKey == "Pan" or pKey == "Tilt") then
+			if pKey == "Pan" then sl.basePan = ratio else sl.baseTilt = ratio end
+		else
+			if type(prof[pKey]) == "number" then
+				sendChannelValue(univ, item.Address + prof[pKey], coarseVal, true)
+			end
+			if pKey == "Pan" and type(prof.PanFine) == "number" then
+				sendChannelValue(univ, item.Address + prof.PanFine, fineVal, true)
+			elseif pKey == "Tilt" and type(prof.TiltFine) == "number" then
+				sendChannelValue(univ, item.Address + prof.TiltFine, fineVal, true)
+			end
 		end
 	end
 end

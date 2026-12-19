@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCEuD MAX 32)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 32 + HOME 170/128)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -23,6 +23,9 @@ local MAX_VALUE = 255
 local SEND_THROTTLE = 0.035
 local MAX_PACKETS_PER_FRAME = 32
 local MAX_PATCH_COUNT = 32
+
+local DEFAULT_PAN = 170
+local DEFAULT_TILT = 128
 
 local PRISM_STD_FOCUS = 100
 local PRISM_STD_PRISM = 100
@@ -238,6 +241,7 @@ local function applySinglePatch(entry, selectAdded)
 	state.universe = univ
 	state.patchedByUniv[univ][beamId] = {
 		Index = beamId,
+		Universe = univ,
 		Type = devType,
 		Address = addr,
 		EndAddress = math.min(MAX_CHANNELS, addr + span - 1),
@@ -245,6 +249,41 @@ local function applySinglePatch(entry, selectAdded)
 	}
 	if selectAdded then
 		state.selectedIndices = { [beamId] = true }
+	end
+end
+
+local function applyDefaultPanTilt(targetIds)
+	local targets = {}
+	if type(targetIds) == "table" and #targetIds > 0 then
+		targets = getTargets(targetIds)
+	else
+		for _, univ in ipairs({ 1, 2 }) do
+			for _, item in pairs(state.patchedByUniv[univ] or {}) do
+				if type(item) == "table" then
+					table.insert(targets, item)
+				end
+			end
+		end
+		table.sort(targets, function(a, b) return a.Index < b.Index end)
+	end
+
+	for _, item in ipairs(targets) do
+		local prof = item.Profile
+		if prof and prof.Group == "MovingHead" then
+			local univ = item.Universe or state.universe
+			if type(prof.Pan) == "number" then
+				sendChannelValue(univ, item.Address + prof.Pan, DEFAULT_PAN, true)
+			end
+			if type(prof.PanFine) == "number" then
+				sendChannelValue(univ, item.Address + prof.PanFine, 0, true)
+			end
+			if type(prof.Tilt) == "number" then
+				sendChannelValue(univ, item.Address + prof.Tilt, DEFAULT_TILT, true)
+			end
+			if type(prof.TiltFine) == "number" then
+				sendChannelValue(univ, item.Address + prof.TiltFine, 0, true)
+			end
+		end
 	end
 end
 
@@ -262,6 +301,9 @@ local function applyAutoPatch(cfg)
 			state.universe = 2
 		elseif tonumber(cfg.universe) == 1 then
 			state.universe = 1
+		end
+		if #cfg.patches > 0 then
+			applyDefaultPanTilt()
 		end
 		return
 	end
@@ -284,12 +326,14 @@ local function applyAutoPatch(cfg)
 		local st = math.min(MAX_CHANNELS, startAddr + (i - 1) * span)
 		state.patchedByUniv[univ][i] = {
 			Index = i,
+			Universe = univ,
 			Type = devType,
 			Address = st,
 			EndAddress = math.min(MAX_CHANNELS, st + span - 1),
 			Profile = prof,
 		}
 	end
+	applyDefaultPanTilt()
 end
 
 local function applyParamAttribute(paramName, rawValue, targetIds)
@@ -477,6 +521,13 @@ task.spawn(function()
 			for _, item in ipairs(list) do applySinglePatch(item, false) end
 		end
 	end
+	local waited = 0
+	while not state.remote and waited < 8 do
+		state.remote = findUdpDmxRemote()
+		task.wait(0.25)
+		waited += 0.25
+	end
+	applyDefaultPanTilt()
 end)
 
 local lastId = 0

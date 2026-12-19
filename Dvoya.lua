@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No yUI) - HP 1 (SYNCED MAX 32 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -21,8 +21,8 @@ local MAX_CHANNELS = 512
 local MIN_VALUE = 0
 local MAX_VALUE = 255
 local SEND_THROTTLE = 0.035
-local MAX_PACKETS_PER_FRAME = 32
-local MAX_PATCH_COUNT = 32
+local MAX_PACKETS_PER_FRAME = 64
+local MAX_PATCH_COUNT = 64
 
 local DEFAULT_PAN = 170
 local DEFAULT_TILT = 128

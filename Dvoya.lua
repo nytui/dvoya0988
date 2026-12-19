@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 32 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No yUI) - HP 1 (SYNCED MAX 32 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")

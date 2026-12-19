@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGuINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -265,7 +265,7 @@ local function getMotionSign(univ, item, slot)
 	local posIdx, count = getGroupPos(univ, item, slot)
 	if count <= 1 then return 1 end
 	local half = (count - 1) / 2
-	if posIdx == half then return 0 end
+	if math.abs(posIdx - half) < 0.01 then return 1 end
 	local s = (posIdx < half) and 1 or -1
 	if mode == "CENTER_OUT" then s = -s end
 	return s
@@ -279,15 +279,24 @@ local function getRadiusFactor(univ, item, slot)
 	if count <= 1 then return 1 end
 	local half = (count - 1) / 2
 	local d = math.abs(posIdx - half) / math.max(0.5, half)
-	if mode == "CENTER_OUT" then return 1 - d end
-	return d
+	local factor = (mode == "CENTER_OUT") and (1 - d) or d
+	return 0.25 + (0.75 * factor)
 end
 
 local function getSpreadOffsetRad(univ, item, slot)
+	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
 	local spreadDeg = math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG)
 	if spreadDeg <= 0 then return 0 end
 	local posIdx, count = getGroupPos(univ, item, slot)
 	if count <= 1 then return 0 end
+
+	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
+		local half = (count - 1) / 2
+		local dist = math.abs(posIdx - half) / math.max(0.5, half)
+		local t = (mode == "CENTER_OUT") and (1 - dist) or dist
+		return math.rad(spreadDeg) * t
+	end
+
 	return math.rad(spreadDeg) * (posIdx / count)
 end
 
@@ -298,10 +307,16 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	local hasTilt = type(prof.Tilt) == "number" or type(prof.TiltFine) == "number"
 	if not (hasPan or hasTilt) then return end
 
-	local theta = (slot.phase * getMotionSign(univ, item, slot)) + getSpreadOffsetRad(univ, item, slot)
+	local theta = slot.phase + getSpreadOffsetRad(univ, item, slot)
 	local sizeScaled = (slot.size or 40) * math.clamp(scale or 1, 0, 1) * getRadiusFactor(univ, item, slot)
 	local dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
+
+	local sign = getMotionSign(univ, item, slot)
+	if AXIS_SHAPES[slot.shapeName] then
+		dPan = dPan * sign
+	end
 	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
+
 	if hasPan then write16(univ, item, "Pan", "PanFine", slot.basePan + dPan, bypass, skipFine) end
 	if hasTilt then write16(univ, item, "Tilt", "TiltFine", slot.baseTilt + dTilt, bypass, skipFine) end
 end

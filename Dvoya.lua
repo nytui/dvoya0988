@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGuINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -58,6 +58,7 @@ local DEVICE_PROFILES = {
 
 local CHASE_MODES = { "Chase", "Conv", "Counter", "Blink", "Flow", "Alt" }
 local SHAPE_TYPES = { "Circle", "Figure8", "Wave", "Sweep", "Scissor", "TiltSine" }
+local SHAPE_DIR_MODES = { "FORWARD", "REVERSE", "CENTER_IN", "CENTER_OUT" }
 
 local state = {
 	universe = 1,
@@ -79,6 +80,7 @@ local state = {
 	shapeSpeed = 1.0,
 	shapeSpread = 360,
 	shapeReverse = false,
+	shapeDirMode = "FORWARD",
 	shapeSlotsByUniv = { [1] = {}, [2] = {} },
 	shapeAccum = 0,
 	shapeFrame = 0,
@@ -228,7 +230,20 @@ local function write16(univ, item, cKey, fKey, ratio, bypass, skipFine)
 	end
 end
 
-local function getSpreadOffsetRad(univ, item, slot)
+local function normalizeShapeDirMode(val)
+	local s = string.upper(tostring(val or "FORWARD"))
+	if s == "FWD" or s == "FORWARD" then return "FORWARD" end
+	if s == "REV" or s == "REVERSE" then return "REVERSE" end
+	if s == "CENTER_IN" or s == "CENTERIN" or s == "IN" then return "CENTER_IN" end
+	if s == "CENTER_OUT" or s == "CENTEROUT" or s == "OUT" then return "CENTER_OUT" end
+	return "FORWARD"
+end
+
+local function getShapeDirOffsetRad(univ, item, slot)
+	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
+	local totalSpreadRad = math.rad(math.clamp(slot.spread or 0, 0, SPREAD_MAX_DEG))
+	if totalSpreadRad <= 0 then return 0, 1 end
+
 	local slots = state.shapeSlotsByUniv[univ] or {}
 	local activeOrder = {}
 	for _, fItem in ipairs(getAllPatchedSorted(univ)) do
@@ -237,15 +252,30 @@ local function getSpreadOffsetRad(univ, item, slot)
 			table.insert(activeOrder, fItem.Index)
 		end
 	end
+
 	local count = #activeOrder
-	if count <= 1 then return 0 end
-	local posIdx = 0
+	if count <= 1 then return 0, 1 end
+
+	local pos = 1
 	for i, fIdx in ipairs(activeOrder) do
-		if fIdx == item.Index then posIdx = i - 1; break end
+		if fIdx == item.Index then pos = i; break end
 	end
-	local totalSpreadRad = math.rad(math.clamp(slot.spread or 0, 0, SPREAD_MAX_DEG))
-	local dir = slot.reverse and -1 or 1
-	return posIdx * (totalSpreadRad / count) * dir
+
+	if mode == "FORWARD" then
+		return ((pos - 1) / count) * totalSpreadRad, 1
+	elseif mode == "REVERSE" then
+		return ((count - pos) / count) * totalSpreadRad, -1
+	elseif mode == "CENTER_IN" then
+		local mid = (count + 1) * 0.5
+		local distFromEdge = (mid - math.abs(pos - mid)) / math.max(1, mid)
+		return (1 - distFromEdge) * totalSpreadRad, 1
+	elseif mode == "CENTER_OUT" then
+		local mid = (count + 1) * 0.5
+		local distFromCenter = math.abs(pos - mid) / math.max(1, mid)
+		return distFromCenter * totalSpreadRad, 1
+	end
+
+	return 0, 1
 end
 
 local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
@@ -255,7 +285,8 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	local hasTilt = type(prof.Tilt) == "number" or type(prof.TiltFine) == "number"
 	if not (hasPan or hasTilt) then return end
 
-	local theta = slot.phase + getSpreadOffsetRad(univ, item, slot)
+	local offsetRad, dirSign = getShapeDirOffsetRad(univ, item, slot)
+	local theta = (slot.phase * dirSign) + offsetRad
 	local dPan, dTilt = evalShape(slot.shapeName, theta, (slot.size or 40) * math.clamp(scale or 1, 0, 1))
 	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
 	if hasPan then write16(univ, item, "Pan", "PanFine", slot.basePan + dPan, bypass, skipFine) end
@@ -396,6 +427,7 @@ local function startShapeEngine(targetIds)
 				stopDuration = BRAKE_DURATION,
 				shapeName = sName,
 				reverse = state.shapeReverse,
+				dirMode = state.shapeDirMode,
 				size = state.shapeSize,
 				speed = state.shapeSpeed,
 				spread = state.shapeSpread,
@@ -440,6 +472,7 @@ local function syncActiveShapeSlots(targetIds)
 			s.speed = state.shapeSpeed
 			s.spread = state.shapeSpread
 			s.reverse = state.shapeReverse
+			s.dirMode = state.shapeDirMode
 		end
 	end
 end
@@ -637,7 +670,7 @@ RunService.Heartbeat:Connect(function(dt)
 					allowTick = ((groupIdx == 0) ~= inGroupB)
 				end
 				if allowTick then
-					local dir = slot.reverse and -1 or 1
+					local dir = (normalizeShapeDirMode(slot.dirMode or state.shapeDirMode) == "REVERSE") and -1 or 1
 					if slot.stopping then
 						slot.stopElapsed += stepDt * dtMul
 						local t = math.clamp(slot.stopElapsed / math.max(0.05, slot.stopDuration), 0, 1)
@@ -803,8 +836,18 @@ local function handleWebCommand(data)
 	elseif action == "SHAPE_SPD" then
 		state.shapeSpeed = math.clamp(tonumber(value) or 1.0, 0.25, 4.0)
 		syncActiveShapeSlots(targetIds)
+	elseif action == "SHAPE_DIR_MODE" then
+		state.shapeDirMode = normalizeShapeDirMode(value)
+		state.shapeReverse = (state.shapeDirMode == "REVERSE")
+		syncActiveShapeSlots(targetIds)
 	elseif action == "SHAPE_DIR" then
-		state.shapeReverse = not state.shapeReverse
+		local curIdx = 1
+		for i, m in ipairs(SHAPE_DIR_MODES) do
+			if m == state.shapeDirMode then curIdx = i; break end
+		end
+		local nextIdx = (curIdx % #SHAPE_DIR_MODES) + 1
+		state.shapeDirMode = SHAPE_DIR_MODES[nextIdx]
+		state.shapeReverse = (state.shapeDirMode == "REVERSE")
 		syncActiveShapeSlots(targetIds)
 	elseif action == "RAINBOW_TOGGLE" then
 		toggleRainbow(targetIds)

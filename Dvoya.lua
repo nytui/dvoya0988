@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCEuD MAX 32)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -250,16 +250,39 @@ end
 
 local function applyAutoPatch(cfg)
 	if type(cfg) ~= "table" then return end
+
+	if type(cfg.patches) == "table" then
+		state.patchedByUniv[1] = {}
+		state.patchedByUniv[2] = {}
+		state.selectedIndices = {}
+		for _, entry in ipairs(cfg.patches) do
+			applySinglePatch(entry, false)
+		end
+		if tonumber(cfg.universe) == 2 then
+			state.universe = 2
+		elseif tonumber(cfg.universe) == 1 then
+			state.universe = 1
+		end
+		return
+	end
+
+	local count = math.clamp(math.floor(tonumber(cfg.count) or 0), 0, MAX_PATCH_COUNT)
 	local univ = (tonumber(cfg.universe) == 2) and 2 or 1
+	state.universe = univ
+	state.patchedByUniv[univ] = {}
+	state.selectedIndices = {}
+
+	if count == 0 then return end
+
 	local chNum = tonumber(cfg.channels) or 16
 	local devType = resolveFixtureType(cfg.fixture, chNum)
 	local prof = getProfile(devType)
 	local span = prof.Span or chNum
+	local startAddr = math.clamp(math.floor(tonumber(cfg.startAddress) or 1), 1, MAX_CHANNELS)
 
-	local rebuilt = {}
-	for i = 1, 12 do
-		local st = math.min(MAX_CHANNELS, 1 + (i - 1) * span)
-		rebuilt[i] = {
+	for i = 1, count do
+		local st = math.min(MAX_CHANNELS, startAddr + (i - 1) * span)
+		state.patchedByUniv[univ][i] = {
 			Index = i,
 			Type = devType,
 			Address = st,
@@ -267,9 +290,6 @@ local function applyAutoPatch(cfg)
 			Profile = prof,
 		}
 	end
-	state.universe = univ
-	state.patchedByUniv[univ] = rebuilt
-	state.selectedIndices = {}
 end
 
 local function applyParamAttribute(paramName, rawValue, targetIds)
@@ -495,4 +515,3 @@ task.spawn(function()
 		task.wait(HEARTBEAT_INTERVAL)
 	end
 end)
- 

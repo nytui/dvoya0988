@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGuINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -46,6 +46,9 @@ local DEVICE_PROFILES = {
 		Group = "MovingHead", Span = 16, Pan = 0, Tilt = 1, PanFine = 2, TiltFine = 3,
 		Shutter = 6, Dimmer = 7, Color = 8, Gobo = 9, Prism = 11, Focus = 12, PrismRot = 14,
 	},
+	["BlinderRing2x"] = {
+		Group = "BlinderRing2x", Span = 10, Dimmer = 0, Shutter = 1, Eye1 = 2, Eye2 = 3, Effect = 4,
+	},
 	["Wallwasher_24X3W"] = WallwasherProfile,
 	["StrobeBar_192_Segment"] = WallwasherProfile,
 	["STROBE_1000W"] = { Group = "Strobe1000W", Span = 8, Dimmer = 0, Effect = 5, Speed = 6, Color = 7 },
@@ -83,6 +86,8 @@ local state = {
 	prismRotateActive = false,
 	rainbowTask = nil,
 	remote = nil,
+	bruteActive = false,
+	bruteSnapshot = nil,
 }
 
 local function isDmxRemote(obj)
@@ -266,12 +271,13 @@ local function resolveFixtureType(rawFixture, channels)
 	if DEVICE_PROFILES[fStr] then return fStr end
 	local lower = string.lower(fStr)
 	if string.find(lower, "clara", 1, true) or string.find(lower, "beam", 1, true) then return "ClaraS14"
+	elseif string.find(lower, "ring", 1, true) or string.find(lower, "blinder", 1, true) then return "BlinderRing2x"
 	elseif string.find(lower, "wallwasher", 1, true) then return "Wallwasher_24X3W"
 	elseif string.find(lower, "strobe", 1, true) then return "STROBE_1000W"
-	elseif string.find(lower, "blinder", 1, true) then return "Blinder"
 	elseif string.find(lower, "par", 1, true) then return "Parled" end
 
 	local chNum = tonumber(channels) or 16
+	if chNum == 10 then return "BlinderRing2x" end
 	if chNum == 6 then return "Parled" end
 	if chNum == 8 then return "Wallwasher_24X3W" end
 	return "ClaraS14"
@@ -517,6 +523,80 @@ local function applyParamAttribute(paramName, rawValue, targetIds)
 	end
 end
 
+local function setBruteMode(enable, targetIds)
+	local univ = state.universe
+	local uBuf = state.univBuffers[univ] or state.univBuffers[1]
+
+	if enable then
+		if state.bruteActive then return end
+		state.bruteActive = true
+
+		local snap = {}
+		for ch = 1, MAX_CHANNELS do
+			snap[ch] = buffer.readu8(uBuf, ch - 1)
+		end
+		state.bruteSnapshot = snap
+
+		local wanted = nil
+		if type(targetIds) == "table" and #targetIds > 0 then
+			wanted = {}
+			for _, id in ipairs(targetIds) do
+				local n = tonumber(id)
+				if n then wanted[math.floor(n)] = true end
+			end
+		end
+
+		for _, item in ipairs(getAllPatchedSorted(univ)) do
+			local prof = item.Profile or {}
+			local isBlinderRing = (prof.Group == "BlinderRing2x")
+			local inScope = (wanted == nil) or wanted[item.Index]
+
+			if isBlinderRing and inScope then
+				if type(prof.Dimmer) == "number" then sendChannelValue(univ, item.Address + prof.Dimmer, MAX_VALUE, true) end
+				if type(prof.Shutter) == "number" then sendChannelValue(univ, item.Address + prof.Shutter, MIN_VALUE, true) end
+				if type(prof.Eye1) == "number" then sendChannelValue(univ, item.Address + prof.Eye1, MAX_VALUE, true) end
+				if type(prof.Eye2) == "number" then sendChannelValue(univ, item.Address + prof.Eye2, MAX_VALUE, true) end
+				if type(prof.Effect) == "number" then sendChannelValue(univ, item.Address + prof.Effect, MAX_VALUE, true) end
+			else
+				if type(prof.Dimmer) == "number" then
+					sendChannelValue(univ, item.Address + prof.Dimmer, MIN_VALUE, true)
+				end
+			end
+		end
+	else
+		if not state.bruteActive then return end
+		state.bruteActive = false
+
+		for _, item in ipairs(getAllPatchedSorted(univ)) do
+			local prof = item.Profile or {}
+			if prof.Group == "BlinderRing2x" then
+				if type(prof.Dimmer) == "number" then sendChannelValue(univ, item.Address + prof.Dimmer, MIN_VALUE, true) end
+				if type(prof.Shutter) == "number" then sendChannelValue(univ, item.Address + prof.Shutter, MIN_VALUE, true) end
+				if type(prof.Eye1) == "number" then sendChannelValue(univ, item.Address + prof.Eye1, MIN_VALUE, true) end
+				if type(prof.Eye2) == "number" then sendChannelValue(univ, item.Address + prof.Eye2, MIN_VALUE, true) end
+				if type(prof.Effect) == "number" then sendChannelValue(univ, item.Address + prof.Effect, MIN_VALUE, true) end
+			end
+		end
+
+		local snap = state.bruteSnapshot
+		state.bruteSnapshot = nil
+		if snap then
+			for _, item in ipairs(getAllPatchedSorted(univ)) do
+				local prof = item.Profile or {}
+				if prof.Group ~= "BlinderRing2x" then
+					local span = prof.Span or 1
+					for off = 0, span - 1 do
+						local ch = item.Address + off
+						if ch >= 1 and ch <= MAX_CHANNELS and snap[ch] ~= nil then
+							sendChannelValue(univ, ch, snap[ch], true)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
 RunService.Heartbeat:Connect(function(dt)
 	local sent = 0
 	while state.txCursor <= #state.txQueueOrder and sent < MAX_PACKETS_PER_FRAME do
@@ -692,8 +772,12 @@ local function handleWebCommand(data)
 		stopChase()
 		stopShapeEngine(targetIds, false)
 		setAllDimmer(MIN_VALUE, targetIds)
-	elseif action == "ALL_DIM_255" or action == "MINI_BRUTE" then
+	elseif action == "ALL_DIM_255" then
 		setAllDimmer(MAX_VALUE, targetIds)
+	elseif action == "MINI_BRUTE_ON" or action == "MINI_BRUTE" then
+		setBruteMode(true, targetIds)
+	elseif action == "MINI_BRUTE_OFF" then
+		setBruteMode(false, targetIds)
 	elseif action == "CHASE_MODE" then
 		state.chaseModeIdx = math.clamp(math.floor(tonumber(value) or 1), 1, #CHASE_MODES)
 		startChase(targetIds)

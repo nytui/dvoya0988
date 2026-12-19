@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 32 + HOME 170/128)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 32 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -26,6 +26,8 @@ local MAX_PATCH_COUNT = 32
 
 local DEFAULT_PAN = 170
 local DEFAULT_TILT = 128
+local SPREAD_MAX_DEG = 360
+local BRAKE_DURATION = 0.14
 
 local PRISM_STD_FOCUS = 100
 local PRISM_STD_PRISM = 100
@@ -52,6 +54,7 @@ local DEVICE_PROFILES = {
 }
 
 local CHASE_MODES = { "Chase", "Conv", "Counter", "Blink", "Flow", "Alt" }
+local SHAPE_TYPES = { "Circle", "Figure8", "Wave", "Sweep", "Scissor", "TiltSine" }
 
 local state = {
 	universe = 1,
@@ -67,6 +70,15 @@ local state = {
 	chaseModeIdx = 1,
 	chaseStepDelay = 0.12,
 	chaseReverse = false,
+	shapeRunning = false,
+	shapeTypeIdx = 1,
+	shapeSize = 40,
+	shapeSpeed = 1.0,
+	shapeSpread = 360,
+	shapeReverse = false,
+	shapeSlotsByUniv = { [1] = {}, [2] = {} },
+	shapeAccum = 0,
+	shapeFrame = 0,
 	prismMode = "NONE",
 	prismRotateActive = false,
 	rainbowTask = nil,
@@ -154,25 +166,73 @@ local function sendChannelValue(univ, channel, rawVal, bypassThrottle)
 	end
 end
 
-RunService.Heartbeat:Connect(function()
-	local sent = 0
-	while state.txCursor <= #state.txQueueOrder and sent < MAX_PACKETS_PER_FRAME do
-		local key = state.txQueueOrder[state.txCursor]
-		state.txCursor += 1
-		local pkt = state.txQueueData[key]
-		if pkt then
-			state.txQueueData[key] = nil
-			state.lastSendTime[key] = os.clock()
-			state.lastSentVal[key] = pkt.val
-			fireDmxPacket(pkt.ch, pkt.val)
-			sent += 1
+local function getAllPatchedSorted(univ)
+	local out = {}
+	for _, item in pairs(state.patchedByUniv[univ] or {}) do
+		if type(item) == "table" then table.insert(out, item) end
+	end
+	table.sort(out, function(a, b) return a.Index < b.Index end)
+	return out
+end
+
+local function evalShape(shapeName, theta, sizeVal)
+	local amp = (sizeVal * 0.5) / MAX_VALUE
+	if shapeName == "Circle" then return math.cos(theta) * amp, math.sin(theta) * amp end
+	if shapeName == "Figure8" then return math.sin(theta) * amp, math.sin(theta * 2) * (amp * 0.75) end
+	if shapeName == "Wave" then return math.sin(theta) * amp, math.cos(theta * 0.5) * (amp * 0.35) end
+	if shapeName == "Scissor" then return math.sin(theta) * amp, 0 end
+	if shapeName == "TiltSine" then return 0, math.sin(theta) * amp end
+	return math.sin(theta) * amp, 0
+end
+
+local function write16(univ, item, cKey, fKey, ratio, bypass, skipFine)
+	local prof = item.Profile
+	if not prof then return end
+	local scaled = math.clamp(ratio, 0, 1) * MAX_VALUE
+	local coarse = math.clamp(math.floor(scaled), MIN_VALUE, MAX_VALUE)
+	if type(prof[cKey]) == "number" then
+		sendChannelValue(univ, item.Address + prof[cKey], coarse, bypass)
+	end
+	if not skipFine and type(prof[fKey]) == "number" then
+		local frac = math.clamp(scaled - coarse, 0, 0.9999)
+		local fine = math.clamp(math.floor(frac * MAX_VALUE + 0.5), MIN_VALUE, MAX_VALUE)
+		sendChannelValue(univ, item.Address + prof[fKey], fine, bypass)
+	end
+end
+
+local function getSpreadOffsetRad(univ, item, slot)
+	local slots = state.shapeSlotsByUniv[univ] or {}
+	local activeOrder = {}
+	for _, fItem in ipairs(getAllPatchedSorted(univ)) do
+		local fSlot = slots[fItem.Index]
+		if fSlot and fSlot.running and fSlot.shapeName == slot.shapeName then
+			table.insert(activeOrder, fItem.Index)
 		end
 	end
-	if state.txCursor > #state.txQueueOrder then
-		table.clear(state.txQueueOrder)
-		state.txCursor = 1
+	local count = #activeOrder
+	if count <= 1 then return 0 end
+	local posIdx = 0
+	for i, fIdx in ipairs(activeOrder) do
+		if fIdx == item.Index then posIdx = i - 1; break end
 	end
-end)
+	local totalSpreadRad = math.rad(math.clamp(slot.spread or 0, 0, SPREAD_MAX_DEG))
+	local dir = slot.reverse and -1 or 1
+	return posIdx * (totalSpreadRad / count) * dir
+end
+
+local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
+	local prof = item.Profile
+	if not prof or prof.Group ~= "MovingHead" then return end
+	local hasPan = type(prof.Pan) == "number" or type(prof.PanFine) == "number"
+	local hasTilt = type(prof.Tilt) == "number" or type(prof.TiltFine) == "number"
+	if not (hasPan or hasTilt) then return end
+
+	local theta = slot.phase + getSpreadOffsetRad(univ, item, slot)
+	local dPan, dTilt = evalShape(slot.shapeName, theta, (slot.size or 40) * math.clamp(scale or 1, 0, 1))
+	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
+	if hasPan then write16(univ, item, "Pan", "PanFine", slot.basePan + dPan, bypass, skipFine) end
+	if hasTilt then write16(univ, item, "Tilt", "TiltFine", slot.baseTilt + dTilt, bypass, skipFine) end
+end
 
 local function getProfile(devType)
 	return DEVICE_PROFILES[devType] or { Group = "Generic", Span = 8, Dimmer = 0 }
@@ -287,6 +347,71 @@ local function applyDefaultPanTilt(targetIds)
 	end
 end
 
+local function startShapeEngine(targetIds)
+	local univ = state.universe
+	state.shapeSlotsByUniv[univ] = state.shapeSlotsByUniv[univ] or {}
+	local slots = state.shapeSlotsByUniv[univ]
+	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
+	local sName = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
+
+	for _, item in ipairs(targets) do
+		if item.Profile and item.Profile.Group == "MovingHead" then
+			local prev = slots[item.Index]
+			slots[item.Index] = {
+				running = true,
+				stopping = false,
+				stopElapsed = 0,
+				stopDuration = BRAKE_DURATION,
+				shapeName = sName,
+				reverse = state.shapeReverse,
+				size = state.shapeSize,
+				speed = state.shapeSpeed,
+				spread = state.shapeSpread,
+				phase = (prev and prev.phase) or 0,
+				basePan = (prev and prev.basePan) or (DEFAULT_PAN / MAX_VALUE),
+				baseTilt = (prev and prev.baseTilt) or (DEFAULT_TILT / MAX_VALUE),
+			}
+		end
+	end
+	state.shapeRunning = true
+end
+
+local function stopShapeEngine(targetIds, immediate)
+	local univ = state.universe
+	local slots = state.shapeSlotsByUniv[univ] or {}
+	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
+	for _, item in ipairs(targets) do
+		local s = slots[item.Index]
+		if s and s.running then
+			if immediate then
+				s.running, s.stopping = false, false
+				write16(univ, item, "Pan", "PanFine", s.basePan or (DEFAULT_PAN / MAX_VALUE), true, false)
+				write16(univ, item, "Tilt", "TiltFine", s.baseTilt or (DEFAULT_TILT / MAX_VALUE), true, false)
+			else
+				s.stopping, s.stopElapsed, s.stopDuration = true, 0, BRAKE_DURATION
+			end
+		end
+	end
+	state.shapeRunning = false
+end
+
+local function syncActiveShapeSlots(targetIds)
+	local univ = state.universe
+	local slots = state.shapeSlotsByUniv[univ] or {}
+	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
+	local sName = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
+	for _, item in ipairs(targets) do
+		local s = slots[item.Index]
+		if s and s.running then
+			s.shapeName = sName
+			s.size = state.shapeSize
+			s.speed = state.shapeSpeed
+			s.spread = state.shapeSpread
+			s.reverse = state.shapeReverse
+		end
+	end
+end
+
 local function applyAutoPatch(cfg)
 	if type(cfg) ~= "table" then return end
 
@@ -358,6 +483,68 @@ local function applyParamAttribute(paramName, rawValue, targetIds)
 		end
 	end
 end
+
+RunService.Heartbeat:Connect(function(dt)
+	local sent = 0
+	while state.txCursor <= #state.txQueueOrder and sent < MAX_PACKETS_PER_FRAME do
+		local key = state.txQueueOrder[state.txCursor]
+		state.txCursor += 1
+		local pkt = state.txQueueData[key]
+		if pkt then
+			state.txQueueData[key] = nil
+			state.lastSendTime[key] = os.clock()
+			state.lastSentVal[key] = pkt.val
+			fireDmxPacket(pkt.ch, pkt.val)
+			sent += 1
+		end
+	end
+	if state.txCursor > #state.txQueueOrder then
+		table.clear(state.txQueueOrder)
+		state.txCursor = 1
+	end
+
+	state.shapeAccum += dt
+	if state.shapeAccum < 0.033 then return end
+	local stepDt = state.shapeAccum
+	state.shapeAccum = 0
+	state.shapeFrame += 1
+
+	local useSplitGroups = (state.shapeSpread or 0) > 0
+	local groupIdx = state.shapeFrame % 2
+	local dtMul = useSplitGroups and 2 or 1
+
+	for univ, slots in pairs(state.shapeSlotsByUniv) do
+		local list = getAllPatchedSorted(univ)
+		for _, item in ipairs(list) do
+			local slot = slots[item.Index]
+			if slot and slot.running then
+				local allowTick = true
+				if useSplitGroups and (slot.spread or 0) > 0 then
+					local inGroupB = item.Index > 12
+					allowTick = ((groupIdx == 0) ~= inGroupB)
+				end
+				if allowTick then
+					local dir = slot.reverse and -1 or 1
+					if slot.stopping then
+						slot.stopElapsed += stepDt * dtMul
+						local t = math.clamp(slot.stopElapsed / math.max(0.05, slot.stopDuration), 0, 1)
+						if t >= 1 then
+							slot.running, slot.stopping = false, false
+							write16(univ, item, "Pan", "PanFine", slot.basePan or (DEFAULT_PAN / MAX_VALUE), true, false)
+							write16(univ, item, "Tilt", "TiltFine", slot.baseTilt or (DEFAULT_TILT / MAX_VALUE), true, false)
+						else
+							slot.phase = (slot.phase + stepDt * dtMul * slot.speed * ((1 - t) ^ 2) * math.pi * 2 * dir) % (math.pi * 2)
+							writeShapeSlotFrame(univ, item, slot, (1 - t) ^ 3, false, true)
+						end
+					else
+						slot.phase = (slot.phase + stepDt * dtMul * slot.speed * math.pi * 2 * dir) % (math.pi * 2)
+						writeShapeSlotFrame(univ, item, slot, 1, false, true)
+					end
+				end
+			end
+		end
+	end
+end)
 
 local function getReqFn()
 	return (syn and syn.request)
@@ -447,6 +634,17 @@ local function toggleRainbow(targetIds)
 	end)
 end
 
+local function resolveShapeTypeIdx(val)
+	if type(val) == "number" then
+		return math.clamp(math.floor(val), 1, #SHAPE_TYPES)
+	end
+	local s = tostring(val or "")
+	for i, name in ipairs(SHAPE_TYPES) do
+		if string.lower(name) == string.lower(s) then return i end
+	end
+	return state.shapeTypeIdx
+end
+
 local function handleWebCommand(data)
 	local action = tostring(data.action or "NONE")
 	local value = data.value
@@ -459,6 +657,7 @@ local function handleWebCommand(data)
 		applyAutoPatch((type(value) == "table") and value or meta)
 	elseif action == "BLACKOUT" or action == "CHASE_OFF" then
 		stopChase()
+		stopShapeEngine(targetIds, false)
 		setAllDimmer(MIN_VALUE, targetIds)
 	elseif action == "ALL_DIM_255" or action == "MINI_BRUTE" then
 		setAllDimmer(MAX_VALUE, targetIds)
@@ -469,6 +668,27 @@ local function handleWebCommand(data)
 		state.chaseReverse = not state.chaseReverse
 	elseif action == "CHASE_SPEED" then
 		state.chaseStepDelay = math.clamp(state.chaseStepDelay - (tonumber(value) or 0), 0.02, 1.0)
+	elseif action == "SHAPE_TOGGLE" then
+		if state.shapeRunning then
+			stopShapeEngine(targetIds, false)
+		else
+			startShapeEngine(targetIds)
+		end
+	elseif action == "SHAPE_TYPE" then
+		state.shapeTypeIdx = resolveShapeTypeIdx(value)
+		syncActiveShapeSlots(targetIds)
+	elseif action == "SHAPE_SIZE" then
+		state.shapeSize = math.clamp(tonumber(value) or 40, 5, 255)
+		syncActiveShapeSlots(targetIds)
+	elseif action == "SHAPE_SPR" then
+		state.shapeSpread = math.clamp(tonumber(value) or 360, 0, SPREAD_MAX_DEG)
+		syncActiveShapeSlots(targetIds)
+	elseif action == "SHAPE_SPD" then
+		state.shapeSpeed = math.clamp(tonumber(value) or 1.0, 0.25, 4.0)
+		syncActiveShapeSlots(targetIds)
+	elseif action == "SHAPE_DIR" then
+		state.shapeReverse = not state.shapeReverse
+		syncActiveShapeSlots(targetIds)
 	elseif action == "RAINBOW_TOGGLE" then
 		toggleRainbow(targetIds)
 	elseif action == "SET_PARAM" and type(value) == "table" then

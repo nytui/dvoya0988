@@ -15,6 +15,7 @@ local STATUS_URL = SERVER_BASE .. "/client-status"
 
 local POLL_INTERVAL = 0.2
 local HEARTBEAT_INTERVAL = 3
+local DEBUG_DMX = true
 
 local MAX_CHANNELS = 512
 local MIN_VALUE = 0
@@ -104,15 +105,28 @@ task.spawn(function()
 		state.remote = findUdpDmxRemote()
 		task.wait(1)
 	end
+	local vehicles = Workspace:FindFirstChild("Vehicles")
+	if vehicles then
+		vehicles.ChildAdded:Connect(function()
+			task.wait(0.15)
+			local r = findUdpDmxRemote()
+			if r then state.remote = r end
+		end)
+	end
 end)
 
 local function fireDmxPacket(channel, val)
 	if not state.remote then state.remote = findUdpDmxRemote() end
 	if state.remote then
+		if DEBUG_DMX then
+			print("[DMX_TX]", state.remote:GetFullName(), "ch=" .. tostring(channel), "val=" .. tostring(val))
+		end
 		local buf = buffer.create(3)
 		buffer.writeu16(buf, 0, channel)
 		buffer.writeu8(buf, 2, val)
 		pcall(function() state.remote:FireServer(buf) end)
+	elseif DEBUG_DMX then
+		warn("[DMX_TX] remote nil ch=" .. tostring(channel) .. " val=" .. tostring(val))
 	end
 end
 
@@ -258,6 +272,29 @@ local function applyAutoPatch(cfg)
 	state.selectedIndices = {}
 end
 
+local function applyParamAttribute(paramName, rawValue, targetIds)
+	local pKey = tostring(paramName or "Dimmer")
+	local num = tonumber(rawValue)
+	if not num then return end
+
+	local ratio = math.clamp(num / MAX_VALUE, 0, 1)
+	local scaled = ratio * MAX_VALUE
+	local coarseVal = math.clamp(math.floor(scaled), MIN_VALUE, MAX_VALUE)
+	local fineVal = math.clamp(math.floor((scaled - coarseVal) * MAX_VALUE + 0.5), MIN_VALUE, MAX_VALUE)
+
+	for _, item in ipairs(getTargets(targetIds)) do
+		local prof = item.Profile
+		if type(prof[pKey]) == "number" then
+			sendChannelValue(state.universe, item.Address + prof[pKey], coarseVal, true)
+		end
+		if pKey == "Pan" and type(prof.PanFine) == "number" then
+			sendChannelValue(state.universe, item.Address + prof.PanFine, fineVal, true)
+		elseif pKey == "Tilt" and type(prof.TiltFine) == "number" then
+			sendChannelValue(state.universe, item.Address + prof.TiltFine, fineVal, true)
+		end
+	end
+end
+
 local function getReqFn()
 	return (syn and syn.request)
 		or (http and http.request)
@@ -371,13 +408,7 @@ local function handleWebCommand(data)
 	elseif action == "RAINBOW_TOGGLE" then
 		toggleRainbow(targetIds)
 	elseif action == "SET_PARAM" and type(value) == "table" then
-		local pKey = tostring(value.param or "Dimmer")
-		local numVal = math.clamp(tonumber(value.value) or MIN_VALUE, MIN_VALUE, MAX_VALUE)
-		for _, item in ipairs(getTargets(targetIds)) do
-			if type(item.Profile[pKey]) == "number" then
-				sendChannelValue(state.universe, item.Address + item.Profile[pKey], numVal, true)
-			end
-		end
+		applyParamAttribute(value.param, value.value, targetIds)
 	elseif action == "BEAM_COLOR" then
 		local cVal = math.clamp(math.floor(tonumber(value) or MIN_VALUE), MIN_VALUE, MAX_VALUE)
 		for _, item in ipairs(getTargets(targetIds)) do
@@ -464,3 +495,4 @@ task.spawn(function()
 		task.wait(HEARTBEAT_INTERVAL)
 	end
 end)
+ 

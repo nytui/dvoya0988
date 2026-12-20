@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SuHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -473,15 +473,20 @@ local function stopShapeEngine(targetIds, immediate)
 	local univ = state.universe
 	local slots = state.shapeSlotsByUniv[univ] or {}
 	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
+
+	table.clear(state.txQueueOrder)
+	table.clear(state.txQueueData)
+	state.txCursor = 1
+
 	for _, item in ipairs(targets) do
 		local s = slots[item.Index]
 		if s and s.running then
-			if immediate then
+			if immediate ~= false then
 				s.running, s.stopping = false, false
 				write16(univ, item, "Pan", "PanFine", s.basePan or (DEFAULT_PAN / MAX_VALUE), true, false)
 				write16(univ, item, "Tilt", "TiltFine", s.baseTilt or (DEFAULT_TILT / MAX_VALUE), true, false)
 			else
-				s.stopping, s.stopElapsed, s.stopDuration = true, 0, BRAKE_DURATION
+				s.stopping, s.stopElapsed, s.stopDuration = true, 0, math.min(BRAKE_DURATION, 0.05)
 			end
 		end
 	end
@@ -652,10 +657,17 @@ local function setBruteMode(enable, targetIds)
 			for _, item in ipairs(getAllPatchedSorted(univ)) do
 				local prof = item.Profile or {}
 				if prof.Group ~= "BlinderRing2x" then
+					local skipPanTilt = (prof.Group == "MovingHead") and state.shapeRunning
+					local panCh = (prof.Pan and (item.Address + prof.Pan)) or -1
+					local panFineCh = (prof.PanFine and (item.Address + prof.PanFine)) or -1
+					local tiltCh = (prof.Tilt and (item.Address + prof.Tilt)) or -1
+					local tiltFineCh = (prof.TiltFine and (item.Address + prof.TiltFine)) or -1
+
 					local span = prof.Span or 1
 					for off = 0, span - 1 do
 						local ch = item.Address + off
-						if ch >= 1 and ch <= MAX_CHANNELS and snap[ch] ~= nil then
+						local isAxis = skipPanTilt and (ch == panCh or ch == panFineCh or ch == tiltCh or ch == tiltFineCh)
+						if not isAxis and ch >= 1 and ch <= MAX_CHANNELS and snap[ch] ~= nil then
 							sendChannelValue(univ, ch, snap[ch], true)
 						end
 					end
@@ -829,7 +841,7 @@ local function handleWebCommand(data)
 		applyAutoPatch((type(value) == "table") and value or meta)
 	elseif action == "BLACKOUT" or action == "CHASE_OFF" then
 		stopChase()
-		stopShapeEngine(targetIds, false)
+		stopShapeEngine(targetIds, true)
 		setAllDimmer(MIN_VALUE, targetIds)
 	elseif action == "ALL_DIM_255" then
 		setAllDimmer(MAX_VALUE, targetIds)
@@ -846,7 +858,7 @@ local function handleWebCommand(data)
 		state.chaseStepDelay = math.clamp(state.chaseStepDelay - (tonumber(value) or 0), 0.02, 1.0)
 	elseif action == "SHAPE_TOGGLE" then
 		if state.shapeRunning then
-			stopShapeEngine(targetIds, false)
+			stopShapeEngine(targetIds, true)
 		else
 			startShapeEngine(targetIds)
 		end

@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENuGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -84,6 +84,7 @@ local state = {
 	shapeDirMode = "FORWARD",
 	shapeSlotsByUniv = { [1] = {}, [2] = {} },
 	shapeAccum = 0,
+	shapePhase = 0,
 	prismMode = "NONE",
 	prismRotateActive = false,
 	rainbowTask = nil,
@@ -270,7 +271,7 @@ local function getSplitSign(univ, item, slot)
 	local mid = (count - 1) * 0.5
 	if math.abs(posIdx - mid) < 0.01 then return 1 end
 
-	-- Kiri = -1, Kanan = +1 (contoh 6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)
+	-- Kiri = -1, Kanan = +1 (contoh 6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)[span_2](start_span)[span_2](end_span)
 	local sign = (posIdx < mid) and -1 or 1
 	if mode == "CENTER_OUT" then
 		sign = -sign
@@ -280,7 +281,7 @@ end
 
 local function getSpreadOffsetRad(univ, item, slot)
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	-- Mode CENTER_IN / CENTER_OUT tanpa offset JARAK (cukup mirror kiri-kanan)
+	-- Mode CENTER_IN / CENTER_OUT tanpa offset JARAK (cukup mirror kiri-kanan)[span_3](start_span)[span_3](end_span)
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
 		return 0
 	end
@@ -308,9 +309,6 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
 		dPan = dPan * sign
-		if not AXIS_SHAPES[slot.shapeName] then
-			dTilt = dTilt * sign
-		end
 	end
 	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
 
@@ -439,6 +437,8 @@ local function startShapeEngine(targetIds)
 	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
 	local sName = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
 
+	state.shapePhase = 0
+
 	for _, item in ipairs(targets) do
 		if item.Profile and item.Profile.Group == "MovingHead" then
 			local itemUniv = item.Universe or univ
@@ -456,7 +456,7 @@ local function startShapeEngine(targetIds)
 				size = state.shapeSize,
 				speed = state.shapeSpeed,
 				spread = state.shapeSpread,
-				phase = (prev and prev.phase) or 0,
+				phase = 0,
 				basePan = (prev and prev.running and prev.basePan) or curPan,
 				baseTilt = (prev and prev.running and prev.baseTilt) or curTilt,
 			}
@@ -484,11 +484,14 @@ local function stopShapeEngine(targetIds, immediate)
 	state.shapeRunning = false
 end
 
-local function syncActiveShapeSlots(targetIds)
+local function syncActiveShapeSlots(targetIds, resetPhase)
 	local univ = state.universe
 	local slots = state.shapeSlotsByUniv[univ] or {}
 	local targets = (type(targetIds) == "table" and #targetIds > 0) and getTargets(targetIds) or getAllPatchedSorted(univ)
 	local sName = SHAPE_TYPES[state.shapeTypeIdx] or "Circle"
+	if resetPhase then
+		state.shapePhase = 0
+	end
 	for _, item in ipairs(targets) do
 		local s = slots[item.Index]
 		if s and s.running then
@@ -498,6 +501,9 @@ local function syncActiveShapeSlots(targetIds)
 			s.spread = state.shapeSpread
 			s.reverse = state.shapeReverse
 			s.dirMode = state.shapeDirMode
+			if resetPhase then
+				s.phase = 0
+			end
 		end
 	end
 end
@@ -679,6 +685,10 @@ RunService.Heartbeat:Connect(function(dt)
 	local stepDt = state.shapeAccum
 	state.shapeAccum = 0
 
+	local globalMode = normalizeShapeDirMode(state.shapeDirMode)
+	local globalDir = (globalMode == "REVERSE" or state.shapeReverse) and -1 or 1
+	state.shapePhase = (state.shapePhase + stepDt * (state.shapeSpeed or 1.0) * math.pi * 2 * globalDir) % (math.pi * 2)
+
 	for univ, slots in pairs(state.shapeSlotsByUniv) do
 		local list = getAllPatchedSorted(univ)
 		for _, item in ipairs(list) do
@@ -694,11 +704,11 @@ RunService.Heartbeat:Connect(function(dt)
 						write16(univ, item, "Pan", "PanFine", slot.basePan or (DEFAULT_PAN / MAX_VALUE), true, false)
 						write16(univ, item, "Tilt", "TiltFine", slot.baseTilt or (DEFAULT_TILT / MAX_VALUE), true, false)
 					else
-						slot.phase = (slot.phase + stepDt * slot.speed * ((1 - t) ^ 2) * math.pi * 2 * dir) % (math.pi * 2)
+						slot.phase = (state.shapePhase * dir) % (math.pi * 2)
 						writeShapeSlotFrame(univ, item, slot, (1 - t) ^ 3, false, false)
 					end
 				else
-					slot.phase = (slot.phase + stepDt * slot.speed * math.pi * 2 * dir) % (math.pi * 2)
+					slot.phase = state.shapePhase
 					writeShapeSlotFrame(univ, item, slot, 1, false, false)
 				end
 			end
@@ -840,20 +850,20 @@ local function handleWebCommand(data)
 		end
 	elseif action == "SHAPE_TYPE" then
 		state.shapeTypeIdx = resolveShapeTypeIdx(value)
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, false)
 	elseif action == "SHAPE_SIZE" then
 		state.shapeSize = math.clamp(tonumber(value) or 40, 5, 255)
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, false)
 	elseif action == "SHAPE_SPR" then
 		state.shapeSpread = math.clamp(tonumber(value) or 360, 0, SPREAD_MAX_DEG)
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, false)
 	elseif action == "SHAPE_SPD" then
 		state.shapeSpeed = math.clamp(tonumber(value) or 1.0, 0.25, 4.0)
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, false)
 	elseif action == "SHAPE_DIR_MODE" then
 		state.shapeDirMode = normalizeShapeDirMode(value)
 		state.shapeReverse = (state.shapeDirMode == "REVERSE")
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, true)
 	elseif action == "SHAPE_DIR" then
 		local curIdx = 1
 		for i, m in ipairs(SHAPE_DIR_MODES) do
@@ -862,7 +872,7 @@ local function handleWebCommand(data)
 		local nextIdx = (curIdx % #SHAPE_DIR_MODES) + 1
 		state.shapeDirMode = SHAPE_DIR_MODES[nextIdx]
 		state.shapeReverse = (state.shapeDirMode == "REVERSE")
-		syncActiveShapeSlots(targetIds)
+		syncActiveShapeSlots(targetIds, true)
 	elseif action == "RAINBOW_TOGGLE" then
 		toggleRainbow(targetIds)
 	elseif action == "SET_PARAM" and type(value) == "table" then

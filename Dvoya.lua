@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SuHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -937,6 +937,7 @@ task.spawn(function()
 end)
 
 local lastId = 0
+local pollInitialized = false
 task.spawn(function()
 	while true do
 		local ok, rawBody = httpRequest("GET", POLL_URL)
@@ -945,7 +946,10 @@ task.spawn(function()
 			if decOk and type(data) == "table" then
 				local cmdId = tonumber(data.id) or 0
 				local act = tostring(data.action or "NONE")
-				if cmdId > lastId and act ~= "NONE" then
+				if not pollInitialized then
+					pollInitialized = true
+					lastId = cmdId
+				elseif cmdId > lastId and act ~= "NONE" then
 					lastId = cmdId
 					pcall(handleWebCommand, data)
 				end

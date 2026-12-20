@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENuGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -15,7 +15,7 @@ local STATUS_URL = SERVER_BASE .. "/client-status"
 
 local POLL_INTERVAL = 0.2
 local HEARTBEAT_INTERVAL = 3
-local DEBUG_DMX = true
+local DEBUG_DMX = false
 
 local MAX_CHANNELS = 512
 local MIN_VALUE = 0
@@ -271,7 +271,7 @@ local function getSplitSign(univ, item, slot)
 	local mid = (count - 1) * 0.5
 	if math.abs(posIdx - mid) < 0.01 then return 1 end
 
-	-- Kiri = -1, Kanan = +1 (contoh 6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)[span_2](start_span)[span_2](end_span)
+	-- Kiri = -1, Kanan = +1 (6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)
 	local sign = (posIdx < mid) and -1 or 1
 	if mode == "CENTER_OUT" then
 		sign = -sign
@@ -281,7 +281,6 @@ end
 
 local function getSpreadOffsetRad(univ, item, slot)
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	-- Mode CENTER_IN / CENTER_OUT tanpa offset JARAK (cukup mirror kiri-kanan)[span_3](start_span)[span_3](end_span)
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
 		return 0
 	end

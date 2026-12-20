@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SuHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -270,6 +270,22 @@ local function getSplitMetrics(univ, item, slot)
 	return side, dist
 end
 
+local function getSpreadOffsetRad(univ, item, slot)
+	local spreadDeg = math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG)
+	if spreadDeg <= 0 then return 0 end
+
+	local posIdx, count = getGroupPos(univ, item, slot)
+	if count <= 1 then return 0 end
+
+	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
+	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
+		local _, dist = getSplitMetrics(univ, item, slot)
+		return math.rad(spreadDeg) * dist
+	end
+
+	return math.rad(spreadDeg) * (posIdx / count)
+end
+
 local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	local prof = item.Profile
 	if not prof or prof.Group ~= "MovingHead" then return end
@@ -278,18 +294,16 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	if not (hasPan or hasTilt) then return end
 
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	local spreadRad = math.rad(math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG))
 	local sizeScaled = (slot.size or 40) * math.clamp(scale or 1, 0, 1)
 	local phi = slot.phase
+	local off = getSpreadOffsetRad(univ, item, slot)
 
 	local dPan, dTilt
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
-		local side, dist = getSplitMetrics(univ, item, slot)
+		local side = getSplitMetrics(univ, item, slot)
 		local sigma = (mode == "CENTER_IN") and side or -side
-		local off = spreadRad * dist
 		if AXIS_SHAPES[slot.shapeName] then
-			local theta = phi + off
-			dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
+			dPan, dTilt = evalShape(slot.shapeName, phi + off, sizeScaled)
 			dPan = dPan * sigma
 		else
 			local mirrorShift = (side < 0) and math.pi or 0
@@ -297,8 +311,6 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 			dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
 		end
 	else
-		local posIdx, count = getGroupPos(univ, item, slot)
-		local off = (count > 1) and (spreadRad * (posIdx / count)) or 0
 		dPan, dTilt = evalShape(slot.shapeName, phi + off, sizeScaled)
 	end
 

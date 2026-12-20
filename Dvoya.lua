@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENuGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -258,45 +258,38 @@ local function getGroupPos(univ, item, slot)
 	return posIdx, #activeOrder
 end
 
-local function getMotionSign(univ, item, slot)
+local function getSplitSign(univ, item, slot)
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	if mode ~= "CENTER_IN" and mode ~= "CENTER_OUT" then return 1 end
-	if not AXIS_SHAPES[slot.shapeName] then return 1 end
-	local posIdx, count = getGroupPos(univ, item, slot)
-	if count <= 1 then return 1 end
-	local half = (count - 1) / 2
-	if math.abs(posIdx - half) < 0.01 then return 1 end
-	local s = (posIdx < half) and 1 or -1
-	if mode == "CENTER_OUT" then s = -s end
-	return s
-end
+	if mode ~= "CENTER_IN" and mode ~= "CENTER_OUT" then
+		return 1
+	end
 
-local function getRadiusFactor(univ, item, slot)
-	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	if mode ~= "CENTER_IN" and mode ~= "CENTER_OUT" then return 1 end
-	if AXIS_SHAPES[slot.shapeName] then return 1 end
 	local posIdx, count = getGroupPos(univ, item, slot)
 	if count <= 1 then return 1 end
-	local half = (count - 1) / 2
-	local d = math.abs(posIdx - half) / math.max(0.5, half)
-	local factor = (mode == "CENTER_OUT") and (1 - d) or d
-	return 0.25 + (0.75 * factor)
+
+	local mid = (count - 1) * 0.5
+	if math.abs(posIdx - mid) < 0.01 then return 1 end
+
+	-- Kiri = -1, Kanan = +1 (contoh 6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)
+	local sign = (posIdx < mid) and -1 or 1
+	if mode == "CENTER_OUT" then
+		sign = -sign
+	end
+	return sign
 end
 
 local function getSpreadOffsetRad(univ, item, slot)
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	local spreadDeg = math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG)
-	if spreadDeg <= 0 then return 0 end
-	local posIdx, count = getGroupPos(univ, item, slot)
-	if count <= 1 then return 0 end
-
+	-- Mode CENTER_IN / CENTER_OUT tanpa offset JARAK (cukup mirror kiri-kanan)
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
-		local half = (count - 1) / 2
-		local dist = math.abs(posIdx - half) / math.max(0.5, half)
-		local t = (mode == "CENTER_OUT") and (1 - dist) or dist
-		return math.rad(spreadDeg) * t
+		return 0
 	end
 
+	local spreadDeg = math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG)
+	if spreadDeg <= 0 then return 0 end
+
+	local posIdx, count = getGroupPos(univ, item, slot)
+	if count <= 1 then return 0 end
 	return math.rad(spreadDeg) * (posIdx / count)
 end
 
@@ -307,13 +300,17 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	local hasTilt = type(prof.Tilt) == "number" or type(prof.TiltFine) == "number"
 	if not (hasPan or hasTilt) then return end
 
+	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
+	local sign = getSplitSign(univ, item, slot)
 	local theta = slot.phase + getSpreadOffsetRad(univ, item, slot)
-	local sizeScaled = (slot.size or 40) * math.clamp(scale or 1, 0, 1) * getRadiusFactor(univ, item, slot)
+	local sizeScaled = (slot.size or 40) * math.clamp(scale or 1, 0, 1)
 	local dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
 
-	local sign = getMotionSign(univ, item, slot)
-	if AXIS_SHAPES[slot.shapeName] then
+	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
 		dPan = dPan * sign
+		if not AXIS_SHAPES[slot.shapeName] then
+			dTilt = dTilt * sign
+		end
 	end
 	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
 

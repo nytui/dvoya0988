@@ -1,4 +1,4 @@
--- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENuGINE)
+-- KK-1024 Headless DMX Receiver (No UI) - HP 1 (SYNCED MAX 64 + HOME 170/128 + SHAPE ENGINE)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -259,38 +259,15 @@ local function getGroupPos(univ, item, slot)
 	return posIdx, #activeOrder
 end
 
-local function getSplitSign(univ, item, slot)
-	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	if mode ~= "CENTER_IN" and mode ~= "CENTER_OUT" then
-		return 1
-	end
-
+local function getSplitMetrics(univ, item, slot)
 	local posIdx, count = getGroupPos(univ, item, slot)
-	if count <= 1 then return 1 end
-
-	local mid = (count - 1) * 0.5
-	if math.abs(posIdx - mid) < 0.01 then return 1 end
-
-	-- Kiri = -1, Kanan = +1 (6 beam: 1-3 kiri, 4-6 kanan; 8 beam: 1-4 kiri, 5-8 kanan)
-	local sign = (posIdx < mid) and -1 or 1
-	if mode == "CENTER_OUT" then
-		sign = -sign
+	if count <= 1 then
+		return 1, 0
 	end
-	return sign
-end
-
-local function getSpreadOffsetRad(univ, item, slot)
-	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
-		return 0
-	end
-
-	local spreadDeg = math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG)
-	if spreadDeg <= 0 then return 0 end
-
-	local posIdx, count = getGroupPos(univ, item, slot)
-	if count <= 1 then return 0 end
-	return math.rad(spreadDeg) * (posIdx / count)
+	local h = (count - 1) * 0.5
+	local side = (posIdx < h) and 1 or -1
+	local dist = math.abs(posIdx - h) / math.max(0.5, h)
+	return side, dist
 end
 
 local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
@@ -301,14 +278,30 @@ local function writeShapeSlotFrame(univ, item, slot, scale, bypass, skipFine)
 	if not (hasPan or hasTilt) then return end
 
 	local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-	local sign = getSplitSign(univ, item, slot)
-	local theta = slot.phase + getSpreadOffsetRad(univ, item, slot)
+	local spreadRad = math.rad(math.clamp(tonumber(slot.spread) or 0, 0, SPREAD_MAX_DEG))
 	local sizeScaled = (slot.size or 40) * math.clamp(scale or 1, 0, 1)
-	local dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
+	local phi = slot.phase
 
+	local dPan, dTilt
 	if mode == "CENTER_IN" or mode == "CENTER_OUT" then
-		dPan = dPan * sign
+		local side, dist = getSplitMetrics(univ, item, slot)
+		local sigma = (mode == "CENTER_IN") and side or -side
+		local off = spreadRad * dist
+		if AXIS_SHAPES[slot.shapeName] then
+			local theta = phi + off
+			dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
+			dPan = dPan * sigma
+		else
+			local mirrorShift = (side < 0) and math.pi or 0
+			local theta = (sigma * phi) + off + mirrorShift
+			dPan, dTilt = evalShape(slot.shapeName, theta, sizeScaled)
+		end
+	else
+		local posIdx, count = getGroupPos(univ, item, slot)
+		local off = (count > 1) and (spreadRad * (posIdx / count)) or 0
+		dPan, dTilt = evalShape(slot.shapeName, phi + off, sizeScaled)
 	end
+
 	if slot.shapeName == "Scissor" and (item.Index % 2 == 0) then dPan = -dPan end
 
 	if hasPan then write16(univ, item, "Pan", "PanFine", slot.basePan + dPan, bypass, skipFine) end
@@ -693,8 +686,6 @@ RunService.Heartbeat:Connect(function(dt)
 		for _, item in ipairs(list) do
 			local slot = slots[item.Index]
 			if slot and slot.running then
-				local mode = normalizeShapeDirMode(slot.dirMode or state.shapeDirMode)
-				local dir = (mode == "REVERSE" or slot.reverse) and -1 or 1
 				if slot.stopping then
 					slot.stopElapsed += stepDt
 					local t = math.clamp(slot.stopElapsed / math.max(0.05, slot.stopDuration), 0, 1)
@@ -703,12 +694,12 @@ RunService.Heartbeat:Connect(function(dt)
 						write16(univ, item, "Pan", "PanFine", slot.basePan or (DEFAULT_PAN / MAX_VALUE), true, false)
 						write16(univ, item, "Tilt", "TiltFine", slot.baseTilt or (DEFAULT_TILT / MAX_VALUE), true, false)
 					else
-						slot.phase = (state.shapePhase * dir) % (math.pi * 2)
-						writeShapeSlotFrame(univ, item, slot, (1 - t) ^ 3, false, false)
+						slot.phase = state.shapePhase
+						writeShapeSlotFrame(univ, item, slot, (1 - t) ^ 3, true, false)
 					end
 				else
 					slot.phase = state.shapePhase
-					writeShapeSlotFrame(univ, item, slot, 1, false, false)
+					writeShapeSlotFrame(univ, item, slot, 1, true, false)
 				end
 			end
 		end
